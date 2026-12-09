@@ -27,7 +27,19 @@ jobs:
           set -euo pipefail
           git diff --exit-code
           python3 .github/ui-preview/prepare-capture.py Sources/MacSyncLite/LiteApp.swift .github/ui-preview/Capture.swift
-          swift run MacSyncLite 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
+          swift build --product MacSyncLite
+          bin="$(swift build --show-bin-path)"
+          app="$RUNNER_TEMP/MacSync-Lite-Capture.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
+          install -m 755 "$bin/MacSyncLite" "$app/Contents/MacOS/MacSyncLite"
+          framework="$(find .build/artifacts -type d -path '*/macos-*/Sparkle.framework' -print -quit)"
+          test -d "$framework"
+          ditto "$framework" "$app/Contents/Frameworks/Sparkle.framework"
+          cp Packaging/Info.plist "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set CFBundleIdentifier org.macsync-lite.ci.capture' "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/MacSyncLite" 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
           grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
           git restore -- Sources/MacSyncLite/LiteApp.swift
           git diff --exit-code
