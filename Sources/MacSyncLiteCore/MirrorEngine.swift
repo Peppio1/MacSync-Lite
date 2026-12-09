@@ -145,7 +145,7 @@ public final class MirrorEngine {
         let config:MirrorPair
         let pair:BoundPair
         let source:[String:FileStamp]
-        let target:[String:SnapshotEntry]
+        var target:[String:SnapshotEntry]
         let directories:[String]
         let copies:[String]
         let deletes:[String]
@@ -154,12 +154,12 @@ public final class MirrorEngine {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
         return x==y ? a<b : x<y
     }
-    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult)throws->Plan {
+    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool)throws->Plan {
         guard let saved=try read(config,pair),!saved.dirty else {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
         var source=try scan(pair,.source,cancelled,onScan)
-        let renamed=try rectify(source,pair:pair,cancelled:cancelled)
+        let renamed=rectifyNames ? try rectify(source,pair:pair,cancelled:cancelled) : 0
         result.renamed+=renamed
         if renamed>0 { source=try scan(pair,.source,cancelled,onScan) }
         try validPaths(source)
@@ -187,7 +187,7 @@ public final class MirrorEngine {
         }
         for path in target.keys where source[path]==nil { deletes.append(path) }
         // Conservative initial threshold: no unattended empty-root or mass purge.
-        if !deletes.isEmpty && (source.isEmpty || deletes.count>=1000 || (deletes.count>=100 && Double(deletes.count)/Double(max(target.count,1))>=0.2)) {
+        if mirrorEnabled && !deletes.isEmpty && (source.isEmpty || deletes.count>=1000 || (deletes.count>=100 && Double(deletes.count)/Double(max(target.count,1))>=0.2)) {
             throw LiteError.blocked("Protezione cancellazioni massive: \(deletes.count) su \(target.count). Nessuna scrittura sul server per questo ciclo.")
         }
         result.sourceEntries+=source.count;result.destinationEntries+=target.count
@@ -199,9 +199,9 @@ public final class MirrorEngine {
     private func createDirectory(_ path:String,plan:Plan,cancelled:()->Bool)throws->SnapshotEntry {
         let p=plan.pair
         try check(p,cancelled)
-        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice),
+        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
               try parent.item()==nil,
-              let sourceParent=try parentOf(path,root:p.source,device:p.sourceDevice),
+              let sourceParent=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
               let current=try sourceParent.item(),let expected=plan.source[path],
               current.sameObject(expected),current.kind == .directory else { throw MountedCopyError.destinationConflict }
         let rc=try parent.withFD{fd in parent.name.withCString{mkdirat(fd,$0,0o777)}}
@@ -226,8 +226,8 @@ public final class MirrorEngine {
     private func copy(_ path:String,plan:Plan,cancelled:()->Bool)throws->SnapshotEntry {
         let p=plan.pair
         try check(p,cancelled)
-        guard let source=try parentOf(path,root:p.source,device:p.sourceDevice),
-              let target=try parentOf(path,root:p.target,device:p.targetDevice),
+        guard let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
+              let target=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
               let expected=plan.source[path],expected.kind == .file,
               try source.item()==expected else { throw MountedCopyError.sourceChanging }
         try expectedTarget(plan.target[path],actual:target.item())
@@ -241,10 +241,12 @@ public final class MirrorEngine {
         // Keep uncertain scratch files isolated after interruption. Never
         // remove an unverified temporary or publish over an unknown target.
         try transfer.copy(source:sourceURL,staging:staged,shouldContinue:{ !cancelled() },progress:{_,_ in})
+        try check(p,cancelled)
+        guard let transferred=try stagingParent.item(),transferred.kind == .file,transferred.size==expected.size else { throw MountedCopyError.stagingIncomplete }
         try FileManager.default.setAttributes([.modificationDate:Date(timeIntervalSince1970:expected.modified)],ofItemAtPath:staged.path)
         try check(p,cancelled)
         guard try source.item()==expected,let ready=try stagingParent.item(),
-              ready.kind == .file,ready.size==expected.size,
+              ready.kind == .file,ready.sameObject(transferred),ready.size==expected.size,
               abs(ready.modified-expected.modified)<=2 else { throw MountedCopyError.stagingIncomplete }
         try expectedTarget(plan.target[path],actual:target.item())
         let rc=try stagingParent.withFD{from in try target.withFD{to in
@@ -263,11 +265,11 @@ public final class MirrorEngine {
     private func delete(_ path:String,plan:Plan,cancelled:()->Bool)throws {
         let p=plan.pair
         try check(p,cancelled)
-        if let source=try parentOf(path,root:p.source,device:p.sourceDevice),try source.item() != nil {
+        if let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),try source.item() != nil {
             throw MountedCopyError.sourceChanging
         }
         guard let old=plan.target[path] else { throw MountedCopyError.destinationConflict }
-        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice),
+        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
               let actual=try parent.item() else {
             // Confirmed exact absence on still-bound destination is safe.
             try check(p,cancelled);return
@@ -277,7 +279,7 @@ public final class MirrorEngine {
         }
         // Reconfirm absence immediately before deleting; never recursively
         // remove directories, including unexpected server-side children.
-        if let source=try parentOf(path,root:p.source,device:p.sourceDevice),try source.item() != nil {
+        if let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),try source.item() != nil {
             throw MountedCopyError.sourceChanging
         }
         try check(p,cancelled)
@@ -288,12 +290,12 @@ public final class MirrorEngine {
     }
     /// One-way incremental mirror. No recursive destination enumeration:
     /// only source scans and exact checks on parents/paths being mutated.
-    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in})throws->MirrorResult {
+    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
         var result=MirrorResult()
         var plans:[Plan]=[]
         for (config,pair) in try pairs(configuration) {
-            plans.append(try prepare(config,pair,cancelled,onScan,&result))
+            plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames))
         }
         var dirty=Set<UUID>()
         func begin(_ id:UUID)throws {
@@ -303,15 +305,20 @@ public final class MirrorEngine {
             // Across ALL mappings, publish new copies before any delete.
             // A move between source folders never deletes the old mirror
             // merely because the new mirror has not been processed yet.
-            for plan in plans {
+            for index in plans.indices {
+                var plan=plans[index]
                 for path in plan.directories {
                     try check(plan.pair,cancelled);try begin(plan.config.id)
-                    try db.put(plan.config.id,path,createDirectory(path,plan:plan,cancelled:cancelled));result.createdDirectories+=1
+                    let created=try createDirectory(path,plan:plan,cancelled:cancelled)
+                    try db.put(plan.config.id,path,created)
+                    plan.target[path]=created
+                    result.createdDirectories+=1
                 }
                 for path in plan.copies {
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     try db.put(plan.config.id,path,copy(path,plan:plan,cancelled:cancelled));result.copied+=1
                 }
+                plans[index]=plan
             }
             if mirrorEnabled && result.skippedUnstable==0 {
                 for plan in plans {

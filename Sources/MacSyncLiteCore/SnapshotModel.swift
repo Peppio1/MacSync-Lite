@@ -136,17 +136,22 @@ struct SafeParent {
         return try FileStamp(s)
     }
 }
-func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true) throws -> SafeParent? {
+func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true, expectedDirectory:((String)->FileStamp?)?=nil) throws -> SafeParent? {
     let parts=path.split(separator:"/",omittingEmptySubsequences:false).map(String.init)
     guard !parts.isEmpty,parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
           !requireValid || WindowsPathSafety.validRelativePath(path) else { throw MountedCopyError.unsafeFile }
     var parent=root
+    var prefix=""
     for part in parts.dropLast() {
+        prefix=prefix.isEmpty ? part : prefix+"/"+part
         let s=try rawStat(parent)
         guard s.st_dev==device else { throw MountedCopyError.volumeChanged }
         let access=SafeParent(url:parent,name:part,device:device,stamp:try FileStamp(s))
         guard let item=try access.item() else { return nil }
         guard item.kind == .directory else { throw MountedCopyError.destinationConflict }
+        if let expectedDirectory {
+            guard let expected=expectedDirectory(prefix),item.sameObject(expected) else { throw MountedCopyError.destinationChanging }
+        }
         parent.appendPathComponent(part,isDirectory:true)
     }
     let s=try rawStat(parent)
