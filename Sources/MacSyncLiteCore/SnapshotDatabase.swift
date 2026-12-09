@@ -1,0 +1,121 @@
+import Foundation
+import SQLite3
+
+struct SavedPair {
+    let binding:PairBinding
+    let dirty:Bool
+    let verifiedAt:Date
+    let entries:[String:SnapshotEntry]
+}
+final class SnapshotDatabase {
+    private let db:OpaquePointer
+    private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
+    init(_ url:URL) throws {
+        var handle:OpaquePointer?
+        guard sqlite3_open_v2(url.path,&handle,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_FULLMUTEX,nil)==SQLITE_OK,
+              let handle else {
+            if let handle { sqlite3_close(handle) }
+            throw JournalError.database("Apertura snapshot SQLite fallita")
+        }
+        db=handle
+        do {
+            try exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            try exec("""
+                CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
+                """)
+        } catch { sqlite3_close(handle); throw error }
+    }
+    deinit { sqlite3_close(db) }
+    private func failure()->JournalError { .database("SQLite: "+String(cString:sqlite3_errmsg(db))) }
+    private func exec(_ sql:String)throws {
+        guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else { throw failure() }
+    }
+    private func statement<T>(_ sql:String,_ action:(OpaquePointer)throws->T)throws->T {
+        var stmt:OpaquePointer?
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK,let stmt else { throw failure() }
+        defer { sqlite3_finalize(stmt) }
+        return try action(stmt)
+    }
+    private func bind(_ text:String,_ i:Int32,_ stmt:OpaquePointer)throws {
+        guard sqlite3_bind_text(stmt,i,text,-1,transient)==SQLITE_OK else { throw failure() }
+    }
+    private func bind(_ data:Data,_ i:Int32,_ stmt:OpaquePointer)throws {
+        let rc=data.withUnsafeBytes{sqlite3_bind_blob(stmt,i,$0.baseAddress,Int32($0.count),transient)}
+        guard rc==SQLITE_OK else { throw failure() }
+    }
+    private func blob(_ stmt:OpaquePointer,_ i:Int32)throws->Data {
+        let n=sqlite3_column_bytes(stmt,i)
+        guard n>0,let p=sqlite3_column_blob(stmt,i) else { throw failure() }
+        return Data(bytes:p,count:Int(n))
+    }
+    private func done(_ stmt:OpaquePointer)throws { guard sqlite3_step(stmt)==SQLITE_DONE else { throw failure() } }
+    private func transaction(_ work:()throws->Void)throws {
+        try exec("BEGIN IMMEDIATE")
+        do { try work();try exec("COMMIT") }
+        catch { try? exec("ROLLBACK");throw error }
+    }
+    func read(_ id:UUID)throws->SavedPair? {
+        let header:(PairBinding,Bool,Date)?=try statement("SELECT binding,dirty,verified FROM lite_pair WHERE id=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE { return nil }
+            guard rc==SQLITE_ROW else { throw failure() }
+            return (try JSONDecoder().decode(PairBinding.self,from:blob(s,0)),sqlite3_column_int(s,1)==1,Date(timeIntervalSince1970:sqlite3_column_double(s,2)))
+        }
+        guard let header else { return nil }
+        let entries:[String:SnapshotEntry]=try statement("SELECT path,stamp FROM lite_entry WHERE pair=?"){s in
+            try bind(id.uuidString,1,s)
+            var rows:[String:SnapshotEntry]=[:]
+            while true {
+                let rc=sqlite3_step(s)
+                if rc==SQLITE_DONE { break }
+                guard rc==SQLITE_ROW,let p=sqlite3_column_text(s,0) else { throw failure() }
+                let key=String(cString:p)
+                guard rows.updateValue(try JSONDecoder().decode(SnapshotEntry.self,from:blob(s,1)),forKey:key)==nil else { throw LiteError.blocked("Snapshot con nomi Unicode equivalenti") }
+            }
+            return rows
+        }
+        return SavedPair(binding:header.0,dirty:header.1,verifiedAt:header.2,entries:entries)
+    }
+    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry])throws {
+        try transaction {
+            try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
+                try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(binding),2,s)
+                guard sqlite3_bind_double(s,3,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
+                try done(s)
+            }
+            try statement("DELETE FROM lite_entry WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
+            try statement("INSERT INTO lite_entry VALUES(?,?,?)"){s in
+                let encoder=JSONEncoder()
+                for (path,entry) in entries {
+                    try bind(id.uuidString,1,s);try bind(path,2,s);try bind(encoder.encode(entry),3,s);try done(s)
+                    guard sqlite3_reset(s)==SQLITE_OK,sqlite3_clear_bindings(s)==SQLITE_OK else { throw failure() }
+                }
+            }
+        }
+    }
+    func dirty(_ id:UUID,_ value:Bool)throws {
+        try statement("UPDATE lite_pair SET dirty=? WHERE id=?"){s in
+            guard sqlite3_bind_int(s,1,value ? 1:0)==SQLITE_OK else { throw failure() }
+            try bind(id.uuidString,2,s);try done(s)
+            guard sqlite3_changes(db)==1 else { throw failure() }
+        }
+    }
+    func put(_ id:UUID,_ path:String,_ entry:SnapshotEntry)throws {
+        try statement("INSERT OR REPLACE INTO lite_entry VALUES(?,?,?)"){s in
+            try bind(id.uuidString,1,s);try bind(path,2,s);try bind(JSONEncoder().encode(entry),3,s);try done(s)
+        }
+    }
+    func remove(_ id:UUID,_ path:String)throws {
+        try statement("DELETE FROM lite_entry WHERE pair=? AND path=?"){s in try bind(id.uuidString,1,s);try bind(path,2,s);try done(s)}
+    }
+    func log(_ id:UUID,_ action:String,_ result:String)throws {
+        try statement("INSERT INTO lite_history(time,pair,action,result) VALUES(?,?,?,?)"){s in
+            guard sqlite3_bind_double(s,1,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
+            try bind(id.uuidString,2,s);try bind(action,3,s);try bind(result,4,s);try done(s)
+        }
+        try exec("DELETE FROM lite_history WHERE id < (SELECT MAX(id)-10000 FROM lite_history)")
+    }
+}

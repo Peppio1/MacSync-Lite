@@ -1,0 +1,193 @@
+import Foundation
+import Darwin
+
+public struct MirrorPair: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public var source: String
+    public var destination: String
+    public init(id:UUID = UUID(), source:String, destination:String) {
+        self.id=id
+        self.source=source
+        self.destination=destination
+    }
+}
+public enum LiteError: LocalizedError {
+    case blocked(String)
+    public var errorDescription:String? {
+        switch self { case .blocked(let reason): return reason }
+    }
+}
+public struct MirrorResult: Sendable, Equatable {
+    public var sourceEntries=0
+    public var destinationEntries=0
+    public var copied=0
+    public var createdDirectories=0
+    public var deleted=0
+    public var renamed=0
+    public var skippedUnstable=0
+    public init() {}
+}
+struct FileStamp: Codable, Equatable, Sendable {
+    enum Kind:String,Codable,Sendable { case file, directory }
+    let kind:Kind
+    let size:Int64
+    let inode:UInt64
+    let birthSec:Int64
+    let birthNS:Int64
+    let mSec:Int64
+    let mNS:Int64
+    let cSec:Int64
+    let cNS:Int64
+    init(_ s:stat) throws {
+        switch s.st_mode & mode_t(S_IFMT) {
+        case mode_t(S_IFREG): kind = .file
+        case mode_t(S_IFDIR): kind = .directory
+        default: throw LiteError.blocked("Elemento non regolare o collegamento simbolico")
+        }
+        size=Int64(s.st_size);inode=UInt64(s.st_ino)
+        birthSec=Int64(s.st_birthtimespec.tv_sec);birthNS=Int64(s.st_birthtimespec.tv_nsec)
+        mSec=Int64(s.st_mtimespec.tv_sec);mNS=Int64(s.st_mtimespec.tv_nsec)
+        cSec=Int64(s.st_ctimespec.tv_sec);cNS=Int64(s.st_ctimespec.tv_nsec)
+    }
+    var modified:Double { Double(mSec)+Double(mNS)/1e9 }
+    var stableSince:Double { max(modified,Double(cSec)+Double(cNS)/1e9) }
+    func sameObject(_ other:Self)->Bool {
+        kind==other.kind && inode==other.inode && birthSec==other.birthSec && birthNS==other.birthNS
+    }
+    func metadataMatches(_ other:Self)->Bool {
+        kind==other.kind && (kind == .directory || (size==other.size && abs(modified-other.modified)<=2))
+    }
+}
+struct SnapshotEntry: Codable, Equatable {
+    let target:FileStamp
+    let sourceProof:FileStamp?
+}
+struct PairBinding: Codable, Equatable {
+    let sourcePath:String
+    let targetPath:String
+    let source:DirectoryBinding
+    let target:DirectoryBinding
+}
+func rawStat(_ url:URL) throws -> stat {
+    var s=stat()
+    guard url.path.withCString({lstat($0,&s)})==0 else {
+        throw LiteError.blocked("Percorso non accessibile (codice \(errno))")
+    }
+    return s
+}
+func exact(_ a:String,_ b:String)->Bool { a.utf8.elementsEqual(b.utf8) }
+func canonical(_ path:String)->URL { URL(fileURLWithPath:path,isDirectory:true).standardizedFileURL.resolvingSymlinksInPath() }
+func overlaps(_ a:String,_ b:String)->Bool {
+    let x=WindowsPathSafety.folded(a), y=WindowsPathSafety.folded(b)
+    return x==y || x.hasPrefix(y+"/") || y.hasPrefix(x+"/")
+}
+struct BoundPair {
+    let source:URL
+    let target:URL
+    let binding:PairBinding
+    let sourceDevice:dev_t
+    let targetDevice:dev_t
+    init(_ pair:MirrorPair) throws {
+        guard pair.source.hasPrefix("/"),pair.destination.hasPrefix("/") else { throw MountedCopyError.invalidMapping }
+        source=canonical(pair.source);target=canonical(pair.destination)
+        guard source.path != "/",target.path != "/",!overlaps(source.path,target.path) else { throw MountedCopyError.invalidMapping }
+        let a=try DirectoryBinding.read(source), b=try DirectoryBinding.read(target)
+        guard !a.volume.isNetworkVolume else { throw LiteError.blocked("La sorgente deve essere locale") }
+        guard !b.volume.isNetworkVolume || (b.volume.fileSystem=="smbfs" && b.volume.isStrongIdentity) else {
+            throw LiteError.blocked("Destinazione di rete non identificabile")
+        }
+        guard !(a.volume==b.volume && a.inode==b.inode) else { throw MountedCopyError.invalidMapping }
+        binding=PairBinding(sourcePath:source.path,targetPath:target.path,source:a,target:b)
+        sourceDevice=try rawStat(source).st_dev;targetDevice=try rawStat(target).st_dev
+    }
+    func verify() throws {
+        guard try DirectoryBinding.read(source)==binding.source,
+              try DirectoryBinding.read(target)==binding.target,
+              try rawStat(source).st_dev==sourceDevice,
+              try rawStat(target).st_dev==targetDevice else { throw MountedCopyError.volumeChanged }
+    }
+}
+struct SafeParent {
+    let url:URL
+    let name:String
+    let device:dev_t
+    let stamp:FileStamp
+    func withFD<T>(_ action:(Int32)->T) throws -> T {
+        let fd=url.path.withCString{Darwin.open($0,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)}
+        guard fd>=0 else { throw MountedCopyError.rootUnavailable }
+        defer { Darwin.close(fd) }
+        var s=stat()
+        guard fstat(fd,&s)==0,s.st_dev==device,try FileStamp(s).sameObject(stamp) else { throw MountedCopyError.volumeChanged }
+        return action(fd)
+    }
+    func item() throws -> FileStamp? {
+        let names=try FileManager.default.contentsOfDirectory(atPath:url.path)
+        let aliases=names.filter{WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(name)}
+        if aliases.isEmpty {
+            var s=stat()
+            let rc=try withFD{fd in name.withCString{fstatat(fd,$0,&s,AT_SYMLINK_NOFOLLOW)}}
+            guard rc != 0,errno==ENOENT else { throw MountedCopyError.destinationConflict }
+            return nil
+        }
+        guard aliases.count==1,exact(aliases[0],name) else { throw MountedCopyError.destinationConflict }
+        var s=stat()
+        let rc=try withFD{fd in name.withCString{fstatat(fd,$0,&s,AT_SYMLINK_NOFOLLOW)}}
+        guard rc==0,s.st_dev==device else { throw MountedCopyError.destinationChanging }
+        return try FileStamp(s)
+    }
+}
+func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true) throws -> SafeParent? {
+    let parts=path.split(separator:"/",omittingEmptySubsequences:false).map(String.init)
+    guard !parts.isEmpty,parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
+          !requireValid || WindowsPathSafety.validRelativePath(path) else { throw MountedCopyError.unsafeFile }
+    var parent=root
+    for part in parts.dropLast() {
+        let s=try rawStat(parent)
+        guard s.st_dev==device else { throw MountedCopyError.volumeChanged }
+        let access=SafeParent(url:parent,name:part,device:device,stamp:try FileStamp(s))
+        guard let item=try access.item() else { return nil }
+        guard item.kind == .directory else { throw MountedCopyError.destinationConflict }
+        parent.appendPathComponent(part,isDirectory:true)
+    }
+    let s=try rawStat(parent)
+    guard s.st_dev==device,try FileStamp(s).kind == .directory else { throw MountedCopyError.volumeChanged }
+    return SafeParent(url:parent,name:parts.last!,device:device,stamp:try FileStamp(s))
+}
+enum LiteScanner {
+    static let staging=".macsync-lite-staging"
+    // The existing MacSync technical directories are never mirrored or removed.
+    static func excluded(_ name:String, atRoot:Bool)->Bool {
+        name==".DS_Store" || (atRoot && [staging,".macsync-staging",".macsync-recovery"].contains(name))
+    }
+    /// POSIX metadata inventory adapted from the original LocalScanner.
+    /// No file contents, no symlinks, no nested mounts, no silently skipped errors.
+    static func scan(_ root:URL, device:dev_t, cancelled:()->Bool) throws -> [String:FileStamp] {
+        var result:[String:FileStamp]=[:]
+        var pending:[(URL,String)]=[(root,"")]
+        var directoryChecks:[(URL,FileStamp)]=[]
+        while let (folder,prefix)=pending.popLast() {
+            if cancelled() { throw SeedVerificationError.cancelled }
+            let before=try rawStat(folder)
+            guard before.st_dev==device,try FileStamp(before).kind == .directory else { throw MountedCopyError.volumeChanged }
+            let initial=try FileStamp(before)
+            for name in try FileManager.default.contentsOfDirectory(atPath:folder.path) {
+                if cancelled() { throw SeedVerificationError.cancelled }
+                if excluded(name,atRoot:prefix.isEmpty) { continue }
+                let path=prefix.isEmpty ? name : prefix+"/"+name
+                let child=folder.appendingPathComponent(name)
+                let s=try rawStat(child)
+                guard s.st_dev==device else { throw LiteError.blocked("Volume annidato nella cartella") }
+                let entry=try FileStamp(s)
+                guard result.updateValue(entry,forKey:path)==nil else { throw LiteError.blocked("Nomi Unicode equivalenti") }
+                if entry.kind == .directory { pending.append((child,path)) }
+            }
+            guard try FileStamp(rawStat(folder))==initial else { throw MountedCopyError.sourceChanging }
+            directoryChecks.append((folder,initial))
+        }
+        for (folder,expected) in directoryChecks {
+            if cancelled() { throw SeedVerificationError.cancelled }
+            guard try FileStamp(rawStat(folder))==expected else { throw MountedCopyError.sourceChanging }
+        }
+        return result
+    }
+}
