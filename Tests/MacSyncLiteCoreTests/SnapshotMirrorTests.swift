@@ -1,0 +1,234 @@
+import XCTest
+import Foundation
+@testable import MacSyncLiteCore
+
+final class SnapshotMirrorTests:XCTestCase {
+    struct Lab {
+        let base:URL
+        let source:URL
+        let target:URL
+        let state:URL
+        let pair:MirrorPair
+    }
+    private func lab(_ targetRoot:URL?=nil,_ body:(Lab)throws->Void)throws {
+        let fm=FileManager.default
+        let base=fm.temporaryDirectory.appendingPathComponent("MacSyncLiteTests-"+UUID().uuidString,isDirectory:true).resolvingSymlinksInPath()
+        let source=base.appendingPathComponent("source",isDirectory:true)
+        let state=base.appendingPathComponent("state",isDirectory:true)
+        let target=(targetRoot ?? base).appendingPathComponent("target-"+UUID().uuidString,isDirectory:true)
+        defer { try? fm.removeItem(at:target);try? fm.removeItem(at:base) }
+        for directory in [source,state,target] { try fm.createDirectory(at:directory,withIntermediateDirectories:true) }
+        try body(Lab(base:base,source:source,target:target,state:state,pair:MirrorPair(source:source.path,destination:target.path)))
+    }
+    private func write(_ value:String,_ path:String,_ root:URL)throws {
+        let url=root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try Data(value.utf8).write(to:url)
+    }
+    private func read(_ path:String,_ root:URL)throws->String {
+        try String(contentsOf:root.appendingPathComponent(path),encoding:.utf8)
+    }
+    private func engine(_ l:Lab,_ transfer:StageTransferEngine = .native)throws->MirrorEngine {
+        try MirrorEngine(stateDirectory:l.state,transfer:transfer,minimumStableAge:0)
+    }
+    private func runCycle(_ engine:MirrorEngine,_ pairs:[MirrorPair],mirror:Bool=true,rectify:Bool=true)throws->MirrorResult {
+        var scans:[MirrorEngine.ScanSide]=[]
+        let result=try engine.synchronize(pairs,mirrorEnabled:mirror,rectifyNames:rectify,onScan:{scans.append($0)})
+        XCTAssertFalse(scans.isEmpty)
+        XCTAssertTrue(scans.allSatisfy{$0 == .source},"A synchronization must never invoke a full destination scan")
+        return result
+    }
+    private func persistentScenario(_ l:Lab,transfer:StageTransferEngine)throws {
+        try write("initial","existing.jpg",l.source)
+        try write("old","obsolete/old.jpg",l.target)
+        do {
+            let e=try engine(l,transfer)
+            var sides:[MirrorEngine.ScanSide]=[]
+            let audit=try e.verifyArchive([l.pair],onScan:{sides.append($0)})
+            XCTAssertEqual(sides,[.source,.destination])
+            XCTAssertEqual(audit.destinationEntries,2)
+            let first=try runCycle(e,[l.pair])
+            XCTAssertEqual(first.copied,1)
+            XCTAssertEqual(first.deleted,2)
+            XCTAssertEqual(first.destinationEntries,1)
+        }
+        let dbURL=l.state.appendingPathComponent("snapshot.sqlite3")
+        var verified:Date?
+        do {
+            let db=try SnapshotDatabase(dbURL)
+            let saved=try XCTUnwrap(db.read(l.pair.id))
+            XCTAssertFalse(saved.dirty)
+            XCTAssertEqual(Set(saved.entries.keys),["existing.jpg"])
+            XCTAssertNotNil(saved.entries["existing.jpg"]?.sourceProof)
+            verified=saved.verifiedAt
+        }
+        // A new engine instance simulates restarting the application.
+        try write("changed and longer","existing.jpg",l.source)
+        try write("new","nested/new.jpg",l.source)
+        try FileManager.default.createDirectory(at:l.source.appendingPathComponent("empty"),withIntermediateDirectories:true)
+        do {
+            let e=try engine(l,transfer)
+            let delta=try runCycle(e,[l.pair])
+            XCTAssertEqual(delta.copied,2)
+            XCTAssertEqual(delta.createdDirectories,2)
+            XCTAssertEqual(delta.destinationEntries,4)
+            XCTAssertEqual(try read("existing.jpg",l.target),"changed and longer")
+            XCTAssertEqual(try read("nested/new.jpg",l.target),"new")
+            let noop=try runCycle(e,[l.pair])
+            XCTAssertEqual(noop.copied,0);XCTAssertEqual(noop.deleted,0)
+            XCTAssertEqual(noop.createdDirectories,0)
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("nested"))
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("empty"))
+            let deletion=try runCycle(e,[l.pair])
+            XCTAssertEqual(deletion.deleted,3)
+            XCTAssertEqual(deletion.destinationEntries,1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("nested").path))
+        }
+        let db=try SnapshotDatabase(dbURL)
+        let last=try XCTUnwrap(db.read(l.pair.id))
+        XCTAssertEqual(last.verifiedAt,verified)
+        XCTAssertFalse(last.dirty)
+        XCTAssertEqual(Set(last.entries.keys),["existing.jpg"])
+        XCTAssertEqual(last.entries["existing.jpg"]?.target,try FileStamp(rawStat(l.target.appendingPathComponent("existing.jpg"))))
+        print("LITE_SNAPSHOT_PERSISTENCE full_destination_scans=1 sync_destination_scans=0 restart=true additions=true modifications=true deletions=true")
+    }
+    func testPersistentDeltaWithoutDestinationScan()throws {
+        try lab{try persistentScenario($0,transfer:.native)}
+    }
+    func testMirrorDisabledPreservesExtrasAndSnapshot()throws {
+        try lab{l in
+            try write("extra","extra.jpg",l.target)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            let result=try runCycle(e,[l.pair],mirror:false)
+            XCTAssertEqual(result.deleted,0);XCTAssertEqual(result.destinationEntries,1)
+            XCTAssertEqual(try read("extra.jpg",l.target),"extra")
+        }
+    }
+    func testNoBaselineAndDirtySnapshotBlockAllMutations()throws {
+        try lab{l in
+            try write("new","new.jpg",l.source)
+            do {
+                let e=try engine(l)
+                XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+                _=try e.verifyArchive([l.pair])
+            }
+            do {
+                let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                try db.dirty(l.pair.id,true)
+            }
+            let e=try engine(l)
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("new.jpg").path))
+            _=try e.verifyArchive([l.pair])
+            XCTAssertEqual(try runCycle(e,[l.pair]).copied,1)
+        }
+    }
+    func testCompleteMutationClearsOnlyItsOwnIntent()throws {
+        try lab{l in
+            try write("a","a.jpg",l.target)
+            do { let e=try engine(l);_=try e.verifyArchive([l.pair]) }
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let entry=try XCTUnwrap(db.read(l.pair.id)?.entries["a.jpg"])
+            try db.dirty(l.pair.id,true)
+            try db.complete(l.pair.id,path:"a.jpg",entry:entry)
+            XCTAssertEqual(try db.read(l.pair.id)?.dirty,false)
+            try db.dirty(l.pair.id,true)
+            XCTAssertEqual(try db.read(l.pair.id)?.dirty,true)
+            XCTAssertEqual(try db.read(l.pair.id)?.entries["a.jpg"],entry)
+        }
+    }
+    func testEmptySourceAndIncompleteScanDoNotDelete()throws {
+        try lab{l in
+            try write("old","old.jpg",l.target)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            try FileManager.default.createSymbolicLink(at:l.source.appendingPathComponent("unsafe"),withDestinationURL:l.target)
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            XCTAssertEqual(try read("old.jpg",l.target),"old")
+        }
+    }
+    func testSourceRectificationAndNestedNames()throws {
+        try lab{l in
+            try write("new","Album./photo.jpg ",l.source)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            let delta=try runCycle(e,[l.pair])
+            XCTAssertEqual(delta.renamed,2)
+            XCTAssertEqual(try read("Album-/photo.jpg",l.source),"new")
+            XCTAssertEqual(try read("Album-/photo.jpg",l.target),"new")
+            XCTAssertEqual(try runCycle(e,[l.pair]).copied,0)
+        }
+    }
+    func testCollisionBlocksBeforeRemoteChanges()throws {
+        try lab{l in
+            try write("a","photo.jpg ",l.source)
+            try write("b","photo.jpg",l.source)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            XCTAssertEqual(try read("photo.jpg ",l.source),"a")
+            XCTAssertEqual(try read("photo.jpg",l.source),"b")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("photo.jpg").path))
+        }
+    }
+    func testExternallyChangedTargetIsNotOverwritten()throws {
+        try lab{l in
+            try write("original","keep.jpg",l.source)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair]);_=try runCycle(e,[l.pair])
+            try write("external change","keep.jpg",l.target)
+            try write("new source","keep.jpg",l.source)
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            XCTAssertEqual(try read("keep.jpg",l.target),"external change")
+        }
+    }
+    func testRootReplacementAndOverlapsBlock()throws {
+        try lab{l in
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            try FileManager.default.moveItem(at:l.target,to:l.base.appendingPathComponent("original-target"))
+            try FileManager.default.createDirectory(at:l.target,withIntermediateDirectories:false)
+            try write("new","new.jpg",l.source)
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            XCTAssertThrowsError(try e.verifyArchive([l.pair]))
+            XCTAssertThrowsError(try e.verifyArchive([l.pair,MirrorPair(source:l.source.path,destination:l.target.path)]))
+        }
+    }
+    func testCopiesAcrossPairsPrecedeDeletes()throws {
+        try lab{a in try lab{b in
+            try write("stay","stay.jpg",a.source)
+            try write("move","folder/photo.jpg",a.source)
+            let e=try engine(a)
+            let pairs=[a.pair,b.pair]
+            _=try e.verifyArchive(pairs);_=try runCycle(e,pairs)
+            try FileManager.default.moveItem(at:a.source.appendingPathComponent("folder"),to:b.source.appendingPathComponent("folder"))
+            let delta=try runCycle(e,pairs)
+            XCTAssertEqual(delta.copied,1)
+            XCTAssertEqual(delta.deleted,2)
+            XCTAssertEqual(try read("folder/photo.jpg",b.target),"move")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:a.target.appendingPathComponent("folder").path))
+        }}
+    }
+    func testProcessLockPreventsConcurrentEngine()throws {
+        try lab{l in
+            let e=try engine(l)
+            withExtendedLifetime(e){ XCTAssertThrowsError(try engine(l)) }
+        }
+    }
+    func testActualSMBAndRclonePersistentDelta()throws {
+        let env=ProcessInfo.processInfo.environment
+        guard env["MACSYNC_TEST_SMB_HOST"]=="127.0.0.1",
+              env["MACSYNC_TEST_SMB_SHARE"]=="MacSyncCI",
+              let mount=env["MACSYNC_TEST_SMB_MOUNT"],
+              let executable=env["MACSYNC_LITE_TEST_RCLONE"] else {
+            if env["MACSYNC_LITE_REQUIRE_SMB"]=="1" {XCTFail("Required disposable SMB fixture absent");return}
+            throw XCTSkip("Disposable SMB fixture not requested")
+        }
+        let root=URL(fileURLWithPath:mount,isDirectory:true)
+        XCTAssertEqual(try VolumeFingerprint.read(at:root).fileSystem.lowercased(),"smbfs")
+        try lab(root){try persistentScenario($0,transfer:.rclone(URL(fileURLWithPath:executable)))}
+        print("LITE_SMB_REAL passed=true")
+    }
+}

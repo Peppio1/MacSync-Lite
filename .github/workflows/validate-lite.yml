@@ -1,0 +1,63 @@
+name: MacSync-Lite validation (internal only)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compile app and run local regression tests
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_SNAPSHOT_PERSISTENCE full_destination_scans=1 sync_destination_scans=0' "$RUNNER_TEMP/lite-local.log"
+  smb:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      MACSYNC_LITE_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: brew install samba
+      - name: Prepare disposable loopback SMB
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Prepare pinned rclone
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/lite-rclone"
+          echo "MACSYNC_LITE_TEST_RCLONE=$RUNNER_TEMP/lite-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Validate actual SMB transfers and persistent snapshot
+        run: |
+          set -o pipefail
+          swift test --filter SnapshotMirrorTests/testActualSMBAndRclonePersistentDelta 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_SMB_REAL passed=true' "$RUNNER_TEMP/lite-smb.log"
+      - if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh
+  package:
+    needs: [local,smb]
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build isolated universal app
+        run: bash Packaging/build-internal.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macsync-lite-internal-0.1.0
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS
+            dist/rclone-provenance.txt
+          if-no-files-found: error
+          retention-days: 7
