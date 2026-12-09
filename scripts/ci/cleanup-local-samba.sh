@@ -17,10 +17,16 @@ fi
 if [ -f "$base/share-path" ]; then
   share="$(cat "$base/share-path")"
   case "$share" in
-    /private/tmp/macsync-ci-share.??????) rm -rf -- "$share";;
+    /private/tmp/macsync-ci-share.??????)
+      if /sbin/mount | /usr/bin/grep -F " on $share (" >/dev/null; then
+        hdiutil detach "$share" -quiet || hdiutil detach "$share" -force -quiet || true
+      fi
+      # Never recursively delete an attached volume on detach failure.
+      if ! /sbin/mount | /usr/bin/grep -F " on $share (" >/dev/null; then rmdir "$share" 2>/dev/null || true; fi
+      ;;
   esac
 fi
 case "$base" in
-  "$RUNNER_TEMP"/macsync-smb-fixture) rm -rf -- "$base";;
+  "$RUNNER_TEMP"/macsync-smb-fixture) if [ -z "${share:-}" ] || ! /sbin/mount | /usr/bin/grep -F " on $share (" >/dev/null; then rm -rf -- "$base"; fi;;
 esac
 echo "Disposable Samba fixture cleanup finished"

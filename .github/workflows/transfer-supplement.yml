@@ -5,6 +5,9 @@ on:
     paths:
       - 'Tests/MacSyncLiteCoreTests/TransferSupplementTests.swift'
       - 'Sources/MacSyncLiteCore/MirrorEngine.swift'
+      - 'Sources/MacSyncLiteCore/DestinationCapacity.swift'
+      - 'scripts/ci/prepare-local-samba.sh'
+      - 'scripts/ci/cleanup-local-samba.sh'
       - '.github/workflows/transfer-supplement.yml'
   workflow_dispatch:
 permissions:

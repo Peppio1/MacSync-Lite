@@ -11,6 +11,12 @@ mountpoint="$base/mounted"
 share="$(mktemp -d /private/tmp/macsync-ci-share.XXXXXX)"
 mkdir -p "$base"/{private,state,cache,lock,pid,logs} "$mountpoint"
 printf '%s\n' "$share" > "$base/share-path"
+# Actual isolated 1 GiB filesystem, not the shared runner disk (which can
+# legitimately be below the 15% reserve). Sparse image grows only as needed.
+hdiutil create -quiet -size 1g -fs HFS+ -volname MacSyncCI -type SPARSE "$base/capacity.sparseimage"
+hdiutil attach -quiet -nobrowse -owners off -mountpoint "$share" "$base/capacity.sparseimage"
+echo "Dedicated disposable SMB volume:"
+df -k "$share"
 user="$(id -un)"
 password="MacSyncCI$(openssl rand -hex 14)"
 printf '::add-mask::%s\n' "$password"
