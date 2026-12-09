@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           git diff --exit-code
           python3 .github/ui-preview/prepare-capture.py Sources/MacSyncLite/LiteApp.swift .github/ui-preview/Capture.swift
-          swift run --product MacSyncLite 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
+          swift run MacSyncLite 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
           grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
           git restore -- Sources/MacSyncLite/LiteApp.swift
           git diff --exit-code
