@@ -61,9 +61,13 @@ public final class MirrorEngine {
         }
         return saved
     }
-    private func scan(_ pair:BoundPair,_ side:ScanSide,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void)throws->[String:FileStamp] {
+    private func scan(_ pair:BoundPair,_ side:ScanSide,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ onProgress:(LiteProgress)->Void={_ in})throws->[String:FileStamp] {
         try check(pair,cancelled);onScan(side)
-        let result=try LiteScanner.scan(side == .source ? pair.source:pair.target,device:side == .source ? pair.sourceDevice:pair.targetDevice,cancelled:cancelled)
+        let root=side == .source ? pair.source:pair.target
+        let started=ProcessInfo.processInfo.systemUptime
+        let result=try LiteScanner.scan(root,device:side == .source ? pair.sourceDevice:pair.targetDevice,cancelled:cancelled){n,path in
+            onProgress(LiteProgress(phase:side == .source ? "Scansione sorgente":"Scansione destinazione",path:root.lastPathComponent+"/"+path,completed:n,seconds:ProcessInfo.processInfo.systemUptime-started,scanning:true))
+        }
         try check(pair,cancelled)
         return result
     }
@@ -78,13 +82,15 @@ public final class MirrorEngine {
     }
     /// Full archive verification; no filesystem writes except the local DB.
     /// On any incomplete scan the previous snapshot stays intact.
-    public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in})throws->MirrorResult {
+    public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
         var result=MirrorResult()
+        var sourceTotals=ArchiveTotals(),destinationTotals=ArchiveTotals()
         for (config,pair) in try pairs(configuration) {
             let previous=try read(config,pair)
-            let source=try scan(pair,.source,cancelled,onScan)
-            let target=try scan(pair,.destination,cancelled,onScan)
+            let source=try scan(pair,.source,cancelled,onScan,onProgress)
+            let target=try scan(pair,.destination,cancelled,onScan,onProgress)
+            sourceTotals.add(source);destinationTotals.add(target)
             try validPaths(target)
             var rows:[String:SnapshotEntry]=[:]
             for (path,actual) in target {
@@ -101,6 +107,66 @@ public final class MirrorEngine {
             result.sourceEntries+=source.count;result.destinationEntries+=target.count
             try db.log(config.id,"verifica","sorgente=\(source.count) destinazione=\(target.count)")
         }
+        result.sourceTotals=sourceTotals;result.destinationTotals=destinationTotals
+        return result
+    }
+
+    /// Independent, read-only local inventory; does not need the SMB volume.
+    /// No snapshot row is modified, and failed scans never publish partial totals.
+    public func scanSources(_ configuration:[MirrorPair],cancelled:()->Bool={false},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
+        try acquire();defer{operation.unlock()}
+        guard !configuration.isEmpty,Set(configuration.map(\.id)).count==configuration.count else{throw LiteError.blocked("Configurare almeno una sorgente")}
+        var roots:[URL]=[],totals=ArchiveTotals()
+        for config in configuration {
+            guard config.source.hasPrefix("/") else{throw LiteError.blocked("Sorgente non configurata")}
+            let root=canonical(config.source)
+            let identity=try DirectoryBinding.read(root)
+            let device=try rawStat(root).st_dev
+            guard root.path != "/",!identity.volume.isNetworkVolume,!overlaps(root.path,state.path),
+                  !roots.contains(where:{overlaps(root.path,$0.path)}) else{throw MountedCopyError.invalidMapping}
+            roots.append(root)
+            let started=ProcessInfo.processInfo.systemUptime
+            let entries=try LiteScanner.scan(root,device:device,cancelled:cancelled){n,path in
+                onProgress(LiteProgress(phase:"Scansione sorgente",path:root.lastPathComponent+"/"+path,completed:n,seconds:ProcessInfo.processInfo.systemUptime-started,scanning:true))
+            }
+            guard !cancelled(),try DirectoryBinding.read(root)==identity,try rawStat(root).st_dev==device else{throw MountedCopyError.volumeChanged}
+            try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
+            totals.add(entries)
+        }
+        var result=MirrorResult()
+        result.sourceEntries=totals.files+totals.folders;result.sourceTotals=totals
+        return result
+    }
+
+    /// Refresh the destination snapshot, retaining only confirmed prior source proofs.
+    /// First setup needs source metadata as well, to avoid recopying unchanged files.
+    public func scanDestinations(_ configuration:[MirrorPair],cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
+        // The existing full verifier is the conservative baseline path.
+        // Subsequent destination-only refreshes do not recursively scan the source.
+        let needsBaseline:Bool
+        do {
+            try acquire();defer{operation.unlock()}
+            needsBaseline=try pairs(configuration).contains{try read($0.0,$0.1)==nil}
+        }
+        if needsBaseline{return try verifyArchive(configuration,cancelled:cancelled,onScan:onScan,onProgress:onProgress)}
+        try acquire();defer{operation.unlock()}
+        var totals=ArchiveTotals()
+        var result=MirrorResult()
+        for (config,pair) in try pairs(configuration) {
+            guard let saved=try read(config,pair) else{throw LiteError.blocked("Snapshot mancante: ripetere la scansione")}
+            let target=try scan(pair,.destination,cancelled,onScan,onProgress)
+            try validPaths(target)
+            var rows:[String:SnapshotEntry]=[:]
+            for (path,actual) in target {
+                let previous=saved.entries[path]
+                rows[path]=SnapshotEntry(target:actual,sourceProof:previous?.target==actual ? previous?.sourceProof:nil)
+            }
+            try check(pair,cancelled)
+            try db.replace(config.id,binding:pair.binding,entries:rows)
+            totals.add(target)
+            try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
+        }
+        result.destinationEntries=totals.files+totals.folders;result.destinationTotals=totals
         return result
     }
 
@@ -157,14 +223,14 @@ public final class MirrorEngine {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
         return x==y ? a<b : x<y
     }
-    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool)throws->Plan {
+    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,onProgress:(LiteProgress)->Void)throws->Plan {
         guard let saved=try read(config,pair),!saved.dirty else {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
-        var source=try scan(pair,.source,cancelled,onScan)
+        var source=try scan(pair,.source,cancelled,onScan,onProgress)
         let renamed=rectifyNames ? try rectify(source,pair:pair,cancelled:cancelled) : 0
         result.renamed+=renamed
-        if renamed>0 { source=try scan(pair,.source,cancelled,onScan) }
+        if renamed>0 { source=try scan(pair,.source,cancelled,onScan,onProgress) }
         try validPaths(source)
         let target=saved.entries
         var targetFold:[String:String]=[:]
@@ -363,17 +429,29 @@ public final class MirrorEngine {
     }
     /// One-way incremental mirror. No recursive destination enumeration:
     /// only source scans and exact checks on parents/paths being mutated.
-    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in})throws->MirrorResult {
+    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
         var result=MirrorResult()
         var plans:[Plan]=[]
         for (config,pair) in try pairs(configuration) {
-            plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames))
+            plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress))
         }
         // Persist intent for exactly one operation. Completion updates the
         // corresponding row and clears the intent in a single transaction.
         func begin(_ id:UUID)throws { try db.dirty(id,true) }
         var phase="preparazione"
+        let allowDeletes=mirrorEnabled && result.skippedUnstable==0
+        let total=plans.reduce(0){$0+$1.directories.count+$1.copies.count+(allowDeletes ? $1.deletes.count:0)}
+        let started=ProcessInfo.processInfo.systemUptime
+        var completed=0,bytes:Int64=0
+        var lastReport:Double=0
+        func report(_ label:String,_ path:String,force:Bool=false){
+            let now=ProcessInfo.processInfo.systemUptime
+            guard force || now-lastReport>=0.5 else{return}
+            lastReport=now
+            onProgress(LiteProgress(phase:label,path:path,completed:completed,total:total,bytes:bytes,seconds:now-started))
+        }
+        report("Preparazione trasferimenti","",force:true)
         do {
             // Across ALL mappings, publish new copies before any delete.
             // A move between source folders never deletes the old mirror
@@ -382,20 +460,24 @@ public final class MirrorEngine {
                 var plan=plans[index]
                 for path in plan.directories {
                     phase="creazione cartella"
+                    report("Creazione cartelle",plan.pair.source.lastPathComponent+"/"+path)
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let created=try createDirectory(path,plan:plan,cancelled:cancelled)
                     try db.complete(plan.config.id,path:path,entry:created)
                     plan.target[path]=created
-                    result.createdDirectories+=1;result.destinationEntries+=1
+                    result.createdDirectories+=1;result.destinationEntries+=1;completed+=1
                 }
                 for path in plan.copies {
                     phase="trasferimento file"
+                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let copied=try copy(path,plan:plan,cancelled:cancelled)
                     try db.complete(plan.config.id,path:path,entry:copied)
-                    if plan.target[path]==nil { result.destinationEntries+=1 }
+                    if plan.target[path]==nil { result.destinationEntries+=1;result.newFiles+=1 }
+                    else {result.updatedFiles+=1}
                     plan.target[path]=copied
-                    result.copied+=1
+                    result.copied+=1;completed+=1;bytes+=max(0,copied.target.size)
+                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
                 }
                 plans[index]=plan
             }
@@ -403,13 +485,15 @@ public final class MirrorEngine {
                 for plan in plans {
                     for path in plan.deletes {
                         phase="cancellazione"
+                        report("Cancellazioni",plan.pair.target.lastPathComponent+"/"+path)
                         try check(plan.pair,cancelled);try begin(plan.config.id)
                         try delete(path,plan:plan,cancelled:cancelled)
-                        try db.complete(plan.config.id,path:path,entry:nil);result.deleted+=1;result.destinationEntries-=1
+                        try db.complete(plan.config.id,path:path,entry:nil);result.deleted+=1;result.destinationEntries-=1;completed+=1
                     }
                 }
             }
             phase="verifica finale"
+            report("Controlli finali","",force:true)
             for plan in plans { try check(plan.pair,cancelled) }
             for plan in plans {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")

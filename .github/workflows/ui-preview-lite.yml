@@ -45,14 +45,14 @@ jobs:
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/MacSyncLite" 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
-          grep -F 'LITE_NATIVE_UI_CAPTURE three_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
+          grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
           git restore -- Sources/MacSyncLite/LiteApp.swift
           git diff --exit-code
-          for name in 01-panoramica-chiaro 02-registro-chiaro 03-impostazioni-chiaro; do
+          for name in 01-panoramica-chiaro 02-registro-chiaro 03-impostazioni-chiaro 04-panoramica-sincronizzazione 05-panoramica-scansione 06-conferma-scansione; do
             test -s "$LITE_UI_CAPTURE_DIR/$name.png"
             sips -g pixelWidth -g pixelHeight "$LITE_UI_CAPTURE_DIR/$name.png"
           done
-          test "$(find "$LITE_UI_CAPTURE_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')" = 3
+          test "$(find "$LITE_UI_CAPTURE_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')" = 6
       - uses: actions/upload-artifact@v4
         with:
           name: MacSync-Lite-native-UI

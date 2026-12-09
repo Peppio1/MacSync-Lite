@@ -31,7 +31,8 @@
         model.lastSync=now
         var result=MirrorResult()
         result.sourceEntries=200000;result.destinationEntries=199987
-        result.copied=25;result.createdDirectories=2;result.deleted=3;result.renamed=1;result.skippedUnstable=0
+        result.copied=34;result.newFiles=22;result.updatedFiles=12;result.createdDirectories=2;result.deleted=3;result.renamed=2;result.skippedUnstable=4
+        model.archive=LiteArchiveSummary(pairs:model.settings.pairs,source:ArchiveTotals(files:9700,folders:115,bytes:150400000000),destination:ArchiveTotals(files:9700,folders:115,bytes:150400000000),sourceDate:now.addingTimeInterval(-3600),destinationDate:now.addingTimeInterval(-3540))
         model.result=result
         model.status="Sincronizzazione completata."
         let completed=LiteCycleRecord(kind:"Sincronizzazione",started:now.addingTimeInterval(-84),finished:now,level:"Completato",message:model.status,counts:LiteCounts(result))
@@ -40,7 +41,16 @@
         try render(content(.overview),name:"01-panoramica-chiaro",scheme:.light,width:1180,height:820,directory:directory)
         try render(content(.logs),name:"02-registro-chiaro",scheme:.light,width:1180,height:820,directory:directory)
         try render(content(.settings),name:"03-impostazioni-chiaro",scheme:.light,width:1180,height:820,directory:directory)
-        print("LITE_NATIVE_UI_CAPTURE three_png=true exact_production_views=true test_fixtures=true")
+        model.busy=true
+        model.operationStarted=Date().addingTimeInterval(-92)
+        model.progress=LiteProgress(phase:"Trasferimento file",path:"Foto_caricate/Samsung_A57/Display.psd",completed:34,total:50,bytes:2281600000,seconds:92)
+        try render(content(.overview),name:"04-panoramica-sincronizzazione",scheme:.light,width:1180,height:820,directory:directory)
+        model.progress=LiteProgress(phase:"Scansione destinazione",path:"Foto_caricate/Samsung_A57",completed:84520,seconds:138,scanning:true)
+        try render(content(.overview),name:"05-panoramica-scansione",scheme:.light,width:1180,height:820,directory:directory)
+        model.busy=false
+        let item=LiteConfirmation(title:"Scansione destinazione",message:"Scansionare tutte le destinazioni e aggiornare lo snapshot e i dati cumulativi? Nessun file verrà copiato o eliminato. La prima scansione richiede anche i metadati delle sorgenti.",icon:"magnifyingglass",button:"Avvia scansione",destructive:false,action:{})
+        try render(LiteConfirmationView(item:item,cancel:{},accept:{}),name:"06-conferma-scansione",scheme:.light,width:480,height:240,directory:directory)
+        print("LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true")
     }
     private static func render<V:View>(_ content:V,name:String,scheme:ColorScheme,width:Int,height:Int,directory:URL)throws {
         let rect=NSRect(x:0,y:0,width:CGFloat(width),height:CGFloat(height))

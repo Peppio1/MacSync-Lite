@@ -21,11 +21,41 @@ public struct MirrorResult: Sendable, Equatable {
     public var sourceEntries=0
     public var destinationEntries=0
     public var copied=0
+    public var newFiles=0
+    public var updatedFiles=0
+    public var sourceTotals:ArchiveTotals?
+    public var destinationTotals:ArchiveTotals?
     public var createdDirectories=0
     public var deleted=0
     public var renamed=0
     public var skippedUnstable=0
     public init() {}
+}
+/// Metadata totals exclude the configured roots and technical files.
+public struct ArchiveTotals:Codable,Equatable,Sendable {
+    public var files:Int=0
+    public var folders:Int=0
+    public var bytes:Int64=0
+    public init(files:Int=0,folders:Int=0,bytes:Int64=0){self.files=files;self.folders=folders;self.bytes=bytes}
+    mutating func add(_ entries:[String:FileStamp]){
+        for item in entries.values {
+            if item.kind == .directory {folders+=1}
+            else {files+=1;bytes+=max(0,item.size)}
+        }
+    }
+}
+/// Observations, never a new destination scan. Unknown totals stay nil.
+public struct LiteProgress:Sendable,Equatable {
+    public let phase:String
+    public let path:String
+    public let completed:Int
+    public let total:Int?
+    public let bytes:Int64
+    public let seconds:Double
+    public let scanning:Bool
+    public init(phase:String,path:String="",completed:Int=0,total:Int?=nil,bytes:Int64=0,seconds:Double=0,scanning:Bool=false){
+        self.phase=phase;self.path=path;self.completed=completed;self.total=total;self.bytes=bytes;self.seconds=seconds;self.scanning=scanning
+    }
 }
 struct FileStamp: Codable, Equatable, Sendable {
     enum Kind:String,Codable,Sendable { case file, directory }
@@ -172,10 +202,12 @@ enum LiteScanner {
     }
     /// POSIX metadata inventory adapted from the original LocalScanner.
     /// No file contents, no symlinks, no nested mounts, no silently skipped errors.
-    static func scan(_ root:URL, device:dev_t, cancelled:()->Bool) throws -> [String:FileStamp] {
+    static func scan(_ root:URL, device:dev_t, cancelled:()->Bool,onProgress:(Int,String)->Void={_,_ in}) throws -> [String:FileStamp] {
         var result:[String:FileStamp]=[:]
         var pending:[(URL,String)]=[(root,"")]
         var directoryChecks:[(URL,FileStamp)]=[]
+        var lastProgress=ProcessInfo.processInfo.systemUptime
+        onProgress(0,root.lastPathComponent)
         while let (folder,prefix)=pending.popLast() {
             if cancelled() { throw SeedVerificationError.cancelled }
             let before=try rawStat(folder)
@@ -191,6 +223,8 @@ enum LiteScanner {
                 let entry=try FileStamp(s)
                 guard result.updateValue(entry,forKey:path)==nil else { throw LiteError.blocked("Nomi Unicode equivalenti") }
                 if entry.kind == .directory { pending.append((child,path)) }
+                let now=ProcessInfo.processInfo.systemUptime
+                if now-lastProgress>=0.5 {lastProgress=now;onProgress(result.count,path)}
             }
             guard try FileStamp(rawStat(folder))==initial else { throw MountedCopyError.sourceChanging }
             directoryChecks.append((folder,initial))
@@ -199,6 +233,7 @@ enum LiteScanner {
             if cancelled() { throw SeedVerificationError.cancelled }
             guard try FileStamp(rawStat(folder))==expected else { throw MountedCopyError.sourceChanging }
         }
+        onProgress(result.count,root.lastPathComponent)
         return result
     }
 }

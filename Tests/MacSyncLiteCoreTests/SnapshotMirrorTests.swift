@@ -92,6 +92,34 @@ final class SnapshotMirrorTests:XCTestCase {
         XCTAssertEqual(last.entries["existing.jpg"]?.target,try FileStamp(rawStat(l.target.appendingPathComponent("existing.jpg"))))
         print("LITE_SNAPSHOT_PERSISTENCE full_destination_scans=1 sync_destination_scans=0 restart=true additions=true modifications=true deletions=true")
     }
+    func testSeparateScansAndCumulativeTotals()throws {
+        try lab{l in
+            try write("12345","album/a.jpg",l.source)
+            try write("123","extra.jpg",l.target)
+            let e=try engine(l)
+            let source=try e.scanSources([l.pair])
+            XCTAssertEqual(source.sourceTotals,ArchiveTotals(files:1,folders:1,bytes:5))
+            XCTAssertNil(source.destinationTotals)
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:false))
+            var sides:[MirrorEngine.ScanSide]=[]
+            let baseline=try e.scanDestinations([l.pair],onScan:{sides.append($0)})
+            XCTAssertEqual(sides,[.source,.destination])
+            XCTAssertEqual(baseline.destinationTotals,ArchiveTotals(files:1,folders:0,bytes:3))
+            let delta=try e.synchronize([l.pair],mirrorEnabled:false)
+            XCTAssertEqual(delta.newFiles,1);XCTAssertEqual(delta.updatedFiles,0)
+            sides=[]
+            let next=try e.scanDestinations([l.pair],onScan:{sides.append($0)})
+            XCTAssertEqual(sides,[.destination])
+            XCTAssertNil(next.sourceTotals)
+            XCTAssertEqual(next.destinationTotals,ArchiveTotals(files:2,folders:1,bytes:8))
+            XCTAssertEqual(try e.synchronize([l.pair],mirrorEnabled:false).copied,0)
+            try write("123456","album/a.jpg",l.source)
+            let update=try e.synchronize([l.pair],mirrorEnabled:false)
+            XCTAssertEqual(update.updatedFiles,1);XCTAssertEqual(update.newFiles,0)
+            try FileManager.default.removeItem(at:l.target)
+            XCTAssertEqual(try e.scanSources([l.pair]).sourceTotals,ArchiveTotals(files:1,folders:1,bytes:6))
+        }
+    }
     func testPersistentDeltaWithoutDestinationScan()throws {
         try lab{try persistentScenario($0,transfer:.native)}
     }
