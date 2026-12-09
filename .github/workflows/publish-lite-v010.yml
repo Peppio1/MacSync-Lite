@@ -1,5 +1,9 @@
 name: Publish signed MacSync-Lite v0.1.0
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-lite-v010.yml'
   workflow_run:
     workflows: ["MacSync-Lite validation (internal only)"]
     types: [completed]
@@ -209,12 +213,78 @@ jobs:
           # files at a non-current tag target; do not broaden token privileges.
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MacSync-Lite v0.1.0" --notes-file docs/RELEASE_v0.1.0.md --draft candidate/*
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.0" --jq .object.sha)" = "$GITHUB_SHA"
           mkdir uploaded
           gh release download v0.1.0 --repo "$GITHUB_REPOSITORY" --dir uploaded
           (cd uploaded && sha256sum -c SHA256SUMS)
           cmp candidate/SHA256SUMS uploaded/SHA256SUMS
           gh release edit v0.1.0 --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.0" --jq .object.sha)" = "$GITHUB_SHA"
           gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,url,assets | jq -e '.isDraft==false and .isPrerelease==false and .tagName=="v0.1.0" and (.assets|length)==7'
           curl --fail --location --silent --show-error --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" -o public-appcast.xml
           cmp public-appcast.xml candidate/appcast.xml
+
+  finalize-existing-draft:
+    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message == 'Finalize already verified MacSync-Lite v0.1.0 draft'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_ID: '475875525'
+      SIGNED_ARTIFACT_ID: '16337803689'
+      TESTED_SHA: '42812ec3474cbe91eb3b60c08ef96003cb9eebd3'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the existing draft against exact signed artifact; publish once
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$TESTED_SHA" HEAD
+          test -z "$(git diff --name-only "$TESTED_SHA" HEAD -- . ':!.github/workflows/publish-lite-v010.yml' ':!docs/RELEASE_v0.1.0.md')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$SIGNED_ARTIFACT_ID" > artifact.json
+          jq -e '.name=="macsync-lite-v010-signed" and .expired==false and .workflow_run.id==48414290877 and .digest=="sha256:66b821ba10a121de35257ed2e63a38e99b96543021dd835ba2b9dd241882ff87"' artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$SIGNED_ARTIFACT_ID/zip" > signed-artifact.zip
+          echo '66b821ba10a121de35257ed2e63a38e99b96543021dd835ba2b9dd241882ff87  signed-artifact.zip' | sha256sum -c -
+          mkdir candidate
+          unzip -q signed-artifact.zip -d candidate
+          (cd candidate && sha256sum -c SHA256SUMS)
+          grep -Fx "commit=$TESTED_SHA" candidate/build-provenance.txt
+          grep -Fx 'validation_run=48411116259' candidate/build-provenance.txt
+          name=MacSync-Lite-v0.1.0-universal.zip
+          printf '302a300506032b6570032100' | xxd -r -p > public.der
+          base64 -d Packaging/SparklePublicKey.txt >> public.der
+          base64 -d "candidate/$name.edsignature" > archive.sig
+          openssl pkeyutl -verify -pubin -keyform DER -inkey public.der -rawin -in "candidate/$name" -sigfile archive.sig
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > draft.json
+          jq -e '.id==475875525 and .tag_name=="v0.1.0" and .draft==true and .prerelease==false and .target_commitish=="d280bd8aef76ef57df40ce00efeee4e56080fcb9" and (.assets|length)==7' draft.json
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          root=pathlib.Path("candidate")
+          files={p.name:p for p in root.iterdir() if p.is_file()}
+          assets=json.loads(pathlib.Path("draft.json").read_text())["assets"]
+          assert len(files)==len(assets)==7
+          assert set(files)=={a["name"] for a in assets}
+          for a in assets:
+              p=files[a["name"]]
+              assert a["state"]=="uploaded" and a["size"]==p.stat().st_size
+              with p.open("rb") as f:
+                  assert a["digest"]=="sha256:"+hashlib.file_digest(f,"sha256").hexdigest()
+              print("Draft asset verified:",p.name)
+          PY
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          # The tag does not exist until the draft is published. Update the
+          # target to the current commit, differing only in release workflow
+          # and documentation, and verify the tag AFTER publication.
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -F prerelease=false -f make_latest=true -f target_commitish="$GITHUB_SHA" > published.json
+          jq -e '.draft==false and .prerelease==false and .tag_name=="v0.1.0" and (.assets|length)==7' published.json
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.0" --jq .object.sha)" = "$GITHUB_SHA"
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" -o public-appcast.xml
+          cmp public-appcast.xml candidate/appcast.xml
+          echo 'LITE_RELEASE_PUBLIC_VERIFIED v0.1.0'
