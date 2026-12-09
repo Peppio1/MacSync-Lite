@@ -373,11 +373,12 @@ private final class Cancellation: @unchecked Sendable {
                     else {
                         self.lastSync=now
                         self.result=value
+                        if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows;self.saveArchive()}
                         self.status=value.skippedUnstable>0 ? "Copie completate; file in modifica rimandati e cancellazioni sospese." : "Sincronizzazione completata."
                     }
                 case .failure(let error):
                     if scheduledAudit {self.auditFailureDate=now}
-                    if !audit {self.lastSync=now;self.result=nil}
+                    if !audit {self.lastSync=now;self.result=nil;self.archive.destinationCapacity=nil;self.saveArchive()}
                     self.status="Operazione sospesa: "+error.localizedDescription
                 }
                 let record:LiteCycleRecord
@@ -785,11 +786,11 @@ private struct LiteFolderZone:View {
             }.font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
             if !source {
                 let rows=model.archive.destinationCapacity ?? []
-                let minimum=rows.map(\.measuredFreePercent).min()
-                Label(minimum.map{"Libero alla scansione (min.): "+$0.formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier:"it_IT")))+"% · riserva 15%"} ?? "Spazio alla scansione: non rilevato · riserva 15%",systemImage:"internaldrive")
+                let minimum=rows.map{100*Double($0.estimatedFreeBytes)/Double($0.totalBytes)}.min()
+                Label(minimum.map{"Libero stimato (min.): "+$0.formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier:"it_IT")))+"% · riserva 15%"} ?? "Spazio stimato: non disponibile · riserva 15%",systemImage:"internaldrive")
                     .font(.caption2).foregroundStyle(minimum.map{$0<15} == true ? MacSyncColors.orange(scheme):Color.secondary)
                     .lineLimit(1).minimumScaleFactor(0.8)
-                    .help(rows.map{"\($0.volume): \($0.measuredFreeBytes.formatted()) / \($0.totalBytes.formatted()) byte liberi alla scansione"}.joined(separator:"\n"))
+                    .help(rows.map{"\($0.volume): \($0.measuredFreeBytes.formatted()) / \($0.totalBytes.formatted()) byte liberi alla scansione; \($0.estimatedFreeBytes.formatted()) byte stimati"}.joined(separator:"\n"))
             }
             Divider()
             Label((source ? "Ultima scansione sorgente: ":"Ultima scansione destinazione: ")+liteDate(date),systemImage:"calendar")

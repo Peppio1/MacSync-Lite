@@ -226,4 +226,71 @@ final class TransferSupplementTests:XCTestCase {
         }
         print("LITE_LOCAL_STAGING_POLICY verified_incomplete_removed=true unknown_preserved=true")
     }
+
+    func testCapacityReservePeakAndPersistentSharedBudget()throws{
+        try lab{a in try lab{b in
+            let fm=FileManager.default
+            let first=Data(repeating:1,count:200_000),second=Data(repeating:2,count:200_000)
+            let pairs=[a.pair,b.pair]
+            try write(first,"first.psd",under:a.source)
+            try write(second,"second.psd",under:b.source)
+            let v=try VolumeFingerprint.read(at:a.target)
+            XCTAssertEqual(DestinationCapacity.key(for:v),DestinationCapacity.key(for:try VolumeFingerprint.read(at:b.target)))
+            let key=DestinationCapacity.key(for:v),total:Int64=10_000_000
+            let db:SnapshotDatabase
+            do{
+                let e=try engine(a,.native)
+                let audit=try e.verifyArchive(pairs)
+                XCTAssertEqual(audit.destinationCapacity?.count,1)
+                db=try SnapshotDatabase(a.state.appendingPathComponent("snapshot.sqlite3"))
+                func setFree(_ bytes:Int64)throws{
+                    try db.saveCapacities([DestinationCapacity(key:key,network:false,volume:"test",totalBytes:total,measuredFreeBytes:bytes,estimatedFreeBytes:bytes,measuredAt:Date(timeIntervalSince1970:1))])
+                }
+                // One file fits but two do not: block before any mutation.
+                try setFree(1_850_000)
+                XCTAssertThrowsError(try sync(e,pairs)){error in XCTAssertTrue(error.localizedDescription.contains("15%"))}
+                XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent("first.psd").path))
+                XCTAssertFalse(fm.fileExists(atPath:b.target.appendingPathComponent("second.psd").path))
+                XCTAssertEqual(try db.capacities().first?.estimatedFreeBytes,1_850_000)
+                // Source-only scan must not refresh the simulated budget.
+                _=try e.scanSources(pairs)
+                XCTAssertEqual(try db.capacities().first?.estimatedFreeBytes,1_850_000)
+                try setFree(2_500_000)
+                XCTAssertEqual(try sync(e,pairs).copied,2)
+                XCTAssertEqual(try db.capacities().first?.estimatedFreeBytes,2_500_000-2*(200_000+DestinationCapacity.overhead))
+                XCTAssertEqual(try db.capacities().first?.measuredAt,Date(timeIntervalSince1970:1))
+                try setFree(1_600_000)
+            }
+            // Even a same-size replacement needs a full new temporary file.
+            try write(second,"first.psd",under:a.source)
+            do{
+                let e=try engine(a,.native)
+                XCTAssertThrowsError(try sync(e,pairs)){error in XCTAssertTrue(error.localizedDescription.contains("15%"))}
+                XCTAssertEqual(try Data(contentsOf:a.target.appendingPathComponent("first.psd")),first)
+                XCTAssertEqual(try db.capacities().first?.estimatedFreeBytes,1_600_000)
+                try db.saveCapacities([])
+                XCTAssertThrowsError(try sync(e,pairs)){error in XCTAssertTrue(error.localizedDescription.contains("Scansione destinazione"))}
+                let refreshed=try e.scanDestinations(pairs)
+                XCTAssertEqual(refreshed.destinationCapacity?.count,1)
+                XCTAssertNotEqual(try db.capacities().first?.measuredAt,Date(timeIntervalSince1970:1))
+            }
+        }}
+        print("LITE_CAPACITY_POLICY reserve_15=true peak_copy=true shared_volume=true persistent=true source_scan_unchanged=true")
+    }
+    func testCapacityConservativeNetworkAndNoDeletionCredit()throws{
+        let now=Date()
+        var rows=[
+            DestinationCapacity(key:"network:a",network:true,volume:"A",totalBytes:10_000_000,measuredFreeBytes:2_000_000,estimatedFreeBytes:2_000_000,measuredAt:now),
+            DestinationCapacity(key:"network:b",network:true,volume:"B",totalBytes:20_000_000,measuredFreeBytes:3_300_000,estimatedFreeBytes:3_300_000,measuredAt:now)
+        ]
+        let charge=try DestinationCapacity.charge(size:100_000)
+        try DestinationCapacity.debit(&rows,key:"network:a",network:true,amount:charge)
+        XCTAssertEqual(rows.map(\.estimatedFreeBytes),[2_000_000-charge,3_300_000-charge])
+        try DestinationCapacity.releaseReplacement(&rows,key:"network:a",network:true,incoming:100_000,previous:200_000)
+        XCTAssertEqual(rows.map(\.estimatedFreeBytes),[2_000_000-DestinationCapacity.overhead,3_300_000-DestinationCapacity.overhead])
+        let prior=rows
+        XCTAssertThrowsError(try DestinationCapacity.debit(&rows,key:"network:a",network:true,amount:250_000))
+        XCTAssertEqual(rows,prior)
+        XCTAssertEqual(rows[1].reserveBytes,3_000_000)
+    }
 }

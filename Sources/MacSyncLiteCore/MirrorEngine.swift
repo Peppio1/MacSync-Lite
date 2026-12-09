@@ -515,6 +515,13 @@ public final class MirrorEngine {
             // No deletion credit: copies always precede mirror deletions.
             // An unknown capacity must not silently disable the 15% guard.
             var simulated=capacities
+            // If any mounted SMB share has no observation, we cannot know
+            // whether it aliases the same physical disk as another share.
+            if plans.contains(where:{$0.pair.binding.target.volume.isNetworkVolume && (!$0.directories.isEmpty || !$0.copies.isEmpty)}) {
+                for plan in plans where plan.pair.binding.target.volume.isNetworkVolume {
+                    _=try DestinationCapacity.indices(simulated,key:DestinationCapacity.key(for:plan.pair.binding.target.volume),network:true)
+                }
+            }
             for plan in plans {
                 activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                 let v=plan.pair.binding.target.volume,key=DestinationCapacity.key(for:v)
