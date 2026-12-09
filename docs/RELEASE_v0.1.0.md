@@ -3,16 +3,19 @@
 Prima versione indipendente, destinata al collaudo operativo sul Mac. Richiede macOS 13 o successivo; Universal (Intel e Apple Silicon).
 
 ## Funzionalità
-- Panoramica compatta, registro persistente dei cicli con esportazione TXT/CSV, impostazioni.
-- Configurazione cartelle sorgente e destinazione, drag and drop, rimozione del percorso dalla configurazione senza eliminare file.
+- Panoramica compatta, registro persistente con esportazione TXT/CSV, impostazioni.
+- Cartelle configurabili con drag and drop; rimozione dei percorsi senza eliminare file.
 - Scansioni separate con riepiloghi cumulativi; la prima scansione destinazione richiede anche i metadati sorgente. Scansioni automatiche e sincronizzazione pianificata per giorni/orario.
 - Sincronizzazione incrementale con snapshot SQLite aggiornato a ogni operazione confermata, mirroring opzionale e rettifica locale dei nomi incompatibili su consenso esplicito.
 - Rclone su SMB, nessuna scansione completa della destinazione durante la sincronizzazione ordinaria.
-- Avvio al login tramite SMAppService; aggiornamenti Sparkle con chiave e feed indipendenti, controllo giornaliero e manuale, installazione su conferma.
+- Dettagli dei singoli file, categorie cliccabili, ricerca e paginazione, apertura in Finder/app predefinita per percorsi ancora disponibili; storico dei cicli.
+- Avvio al login tramite SMAppService, avvio nascosto opzionale, esecuzione indipendente dalla finestra e menu nella barra di macOS.
+- Controlli di connessione e tentativo di rimontaggio automatico SMB opzionale con credenziali autorizzate da macOS. Nuovo percorso accettato soltanto dopo verifica della stessa identità; le cancellazioni speculari devono essere nuovamente autorizzate in caso di cambio punto di montaggio.
+- Aggiornamenti Sparkle con chiave e feed indipendenti, controllo giornaliero e manuale, installazione su conferma.
 
-## Limiti della prima versione
-- Elenchi dettagliati per singolo file e apertura in Finder/app, avvio nascosto al login, rimontaggio automatico delle condivisioni SMB assenti e indicatori di connessione effettivi non ancora completati. Montare manualmente SMB e assicurarsi che VPN e condivisione siano disponibili; il motore blocca le operazioni quando non può confermare le radici. Il recupero dopo rimontaggio allo stesso percorso è stato collaudato in laboratorio.
-- Le statistiche archivio rappresentano le ultime scansioni riuscite, non un inventario in tempo reale. La barra mostra velocità media su byte confermati e stime su operazioni pianificate; durante le scansioni non inventa un totale.
+## Limiti del primo collaudo
+- Il rimontaggio automatico richiede VPN, server e credenziali disponibili. Il vero avvio al login e il rimontaggio NetFS con le credenziali dell'utente devono ancora essere collaudati sul suo Mac. Non sostituisce un client VPN.
+- Le statistiche archivio rappresentano le ultime scansioni riuscite. La barra mostra velocità media su byte confermati e stime su operazioni pianificate; durante le scansioni non inventa un totale.
 - Scansioni di metadati, non confronto hash dei contenuti. Protezione cancellazioni massive e conflitti attiva. Il collaudo su iMac/Windows Server reale resta necessario.
 
 ## Installazione
@@ -20,4 +23,4 @@ Aprire il DMG, trascinare MacSync-Lite.app in Applicazioni e aprirla. Firma ad h
 
 Gli aggiornamenti firmati richiedono conferma esplicita, backup locale verificato e sospensione delle sincronizzazioni fino al riavvio. La prossima versione dovrà essere pubblicata con numero build superiore e la stessa chiave Sparkle indipendente.
 
-Validazione: workflow 48406300290, commit 0fd0eb70ba65a7654e888d51a6beff81cabcf94f. Test locali e SMB reali in laboratorio, pacchetto Universal, installazione Sparkle e rifiuto pacchetto alterato. Provenienza e checksum negli asset della release.
+Il pacchetto pubblicato deve provenire dalla validazione 48411116259 del commit 42812ec3474cbe91eb3b60c08ef96003cb9eebd3. Il tag punta al commit di pubblicazione, con codice applicativo e file di compilazione identici al commit collaudato. Provenienza e checksum negli asset della release.

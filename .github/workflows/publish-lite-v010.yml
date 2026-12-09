@@ -1,9 +1,9 @@
 name: Publish signed MacSync-Lite v0.1.0
 on:
-  push:
+  workflow_run:
+    workflows: ["MacSync-Lite validation (internal only)"]
+    types: [completed]
     branches: [main]
-    paths:
-      - '.github/workflows/publish-lite-v010.yml'
   workflow_dispatch:
     inputs:
       validation_run:
@@ -22,14 +22,14 @@ concurrency:
   cancel-in-progress: false
 jobs:
   sign:
-    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Publish validated MacSync-Lite v0.1.0 with independent Sparkle signing')
+    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_sha == '42812ec3474cbe91eb3b60c08ef96003cb9eebd3' && github.event.workflow_run.id == 48411116259))
     runs-on: macos-15-intel
     timeout-minutes: 20
     environment: macsync-lite-release
     env:
       GH_TOKEN: ${{ github.token }}
-      RUN_ID: ${{ inputs.validation_run || '48406300290' }}
-      ARTIFACT_ID: ${{ inputs.artifact_id || '16336504036' }}
+      RUN_ID: ${{ inputs.validation_run || github.event.workflow_run.id }}
+      ARTIFACT_ID: ${{ inputs.artifact_id || '' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -43,13 +43,21 @@ jobs:
           public="$(cat Packaging/SparklePublicKey.txt)"
           swift Packaging/verify-public-key.swift "$public"
           test "$public" != 'SDsuoQo3jF5WNHSC1yo6B92Nanc9bBdjHJ8O474h9LU='
-          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          if [[ -z "$ARTIFACT_ID" ]]; then
+            # One-time authorized automatic publication of the exact approved validation run.
+            test "$RUN_ID" = 48411116259
+            ARTIFACT_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" | jq -er '[.artifacts[] | select(.name=="macsync-lite-internal-0.1.0" and .expired==false)] | if length==1 then .[0].id else error("Expected exactly one validated artifact") end')"
+          fi
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          printf 'ARTIFACT_ID=%s\n' "$ARTIFACT_ID" >> "$GITHUB_ENV"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
           jq -e '.head_branch=="main" and .path==".github/workflows/validate-lite.yml" and .status=="completed" and .conclusion=="success" and .run_attempt==1' run.json
           tested="$(jq -er .head_sha run.json)"
           [[ "$tested" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$tested" HEAD
-          test -z "$(git diff --name-only "$tested" HEAD -- Sources Packaging Tests Package.swift Package.resolved scripts .github/workflows/validate-lite.yml)"
+          test -z "$(git diff --name-only "$tested" HEAD -- . ':!.github/workflows/publish-lite-v010.yml' ':!docs/RELEASE_v0.1.0.md')"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/1/jobs" | jq -e '([.jobs[].name]|sort)==["local","package","smb"] and all(.jobs[];.conclusion=="success") and any(.jobs[]; .name=="package" and any(.steps[];.name=="Verify Sparkle install and tamper rejection" and .conclusion=="success"))'
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
           jq -e --arg sha "$tested" --argjson run "$RUN_ID" '.name=="macsync-lite-internal-0.1.0" and .expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$sha and (.digest|test("^sha256:[0-9a-f]{64}$"))' artifact.json
@@ -171,7 +179,8 @@ jobs:
           name=MacSync-Lite-v0.1.0-universal.zip
           tested="$(sed -n 's/^commit=//p' candidate/build-provenance.txt)"
           git merge-base --is-ancestor "$tested" HEAD
-          test -z "$(git diff --name-only "$tested" HEAD -- Sources Packaging Tests Package.swift Package.resolved scripts .github/workflows/validate-lite.yml)"
+          test -z "$(git diff --name-only "$tested" HEAD -- . ':!.github/workflows/publish-lite-v010.yml' ':!docs/RELEASE_v0.1.0.md')"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           (cd candidate && sha256sum -c SHA256SUMS)
           printf '302a300506032b6570032100' | xxd -r -p > public.der
           base64 -d Packaging/SparklePublicKey.txt >> public.der
@@ -193,7 +202,14 @@ jobs:
           if gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already exists; refusing to overwrite"; exit 1
           fi
-          gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$tested" --title "MacSync-Lite v0.1.0" --notes-file docs/RELEASE_v0.1.0.md --draft candidate/*
+          # Tag the current default-branch commit, whose application/build sources
+          # are proven identical to the validated commit above. The provenance
+          # asset separately preserves the exact tested source and artifact IDs.
+          # GitHub requires additional workflow permission for divergent workflow
+          # files at a non-current tag target; do not broaden token privileges.
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MacSync-Lite v0.1.0" --notes-file docs/RELEASE_v0.1.0.md --draft candidate/*
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.0" --jq .object.sha)" = "$GITHUB_SHA"
           mkdir uploaded
           gh release download v0.1.0 --repo "$GITHUB_REPOSITORY" --dir uploaded
           (cd uploaded && sha256sum -c SHA256SUMS)
