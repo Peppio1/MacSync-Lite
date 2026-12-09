@@ -1,0 +1,338 @@
+import Foundation
+import Darwin
+
+/// Serial worker; callers must not run two operations on the same instance.
+/// The process lock protects the database across app instances.
+public final class MirrorEngine {
+    public enum ScanSide:Sendable { case source, destination }
+    private let state:URL
+    private let db:SnapshotDatabase
+    private let lock:ExclusiveArchiveLock
+    private let transfer:StageTransferEngine
+    private let age:TimeInterval
+    private let operation=NSLock()
+    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2) throws {
+        state=stateDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        guard try !VolumeFingerprint.read(at:state).isNetworkVolume else { throw LiteError.blocked("Il database deve risiedere su disco locale") }
+        lock=try ExclusiveArchiveLock(url:state.appendingPathComponent("lite.lock"))
+        db=try SnapshotDatabase(state.appendingPathComponent("snapshot.sqlite3"))
+        self.transfer=transfer;age=max(0,minimumStableAge)
+    }
+    private func acquire() throws {
+        guard operation.try() else { throw LiteError.blocked("Operazione già in corso") }
+        do { try lock.verifyHeld(at:state.appendingPathComponent("lite.lock")) }
+        catch { operation.unlock();throw error }
+    }
+    private func check(_ pair:BoundPair,_ cancelled:()->Bool) throws {
+        if cancelled() { throw SeedVerificationError.cancelled }
+        try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
+        try pair.verify()
+    }
+    private func pairs(_ configuration:[MirrorPair]) throws -> [(MirrorPair,BoundPair)] {
+        guard !configuration.isEmpty,Set(configuration.map(\.id)).count==configuration.count else {
+            throw LiteError.blocked("Configurare almeno una coppia distinta")
+        }
+        let result=try configuration.map{($0,try BoundPair($0))}
+        var seen:[(URL,DirectoryBinding)]=[]
+        for (_,pair) in result {
+            for (url,binding) in [(pair.source,pair.binding.source),(pair.target,pair.binding.target)] {
+                guard !overlaps(url.path,state.path) else { throw LiteError.blocked("Cartella dati dell'app inclusa nell'archivio") }
+                for (other,identity) in seen {
+                    guard !overlaps(url.path,other.path) else { throw LiteError.blocked("Radici sovrapposte") }
+                    if binding.volume.mountSource==identity.volume.mountSource,
+                       binding.volume.fileSystem==identity.volume.fileSystem {
+                        let lhs=String(url.path.dropFirst(binding.volume.mountPath.count))
+                        let rhs=String(other.path.dropFirst(identity.volume.mountPath.count))
+                        if binding.inode==identity.inode || (binding.volume.isNetworkVolume && (lhs.isEmpty || rhs.isEmpty || overlaps(lhs,rhs))) {
+                            throw LiteError.blocked("Radici equivalenti o alias della stessa condivisione")
+                        }
+                    }
+                }
+                seen.append((url,binding))
+            }
+        }
+        return result
+    }
+    private func read(_ config:MirrorPair,_ pair:BoundPair)throws->SavedPair? {
+        let saved=try db.read(config.id)
+        guard saved==nil || saved?.binding==pair.binding else {
+            throw LiteError.blocked("Identità delle radici differente: nuova configurazione esplicita necessaria")
+        }
+        return saved
+    }
+    private func scan(_ pair:BoundPair,_ side:ScanSide,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void)throws->[String:FileStamp] {
+        try check(pair,cancelled);onScan(side)
+        let result=try LiteScanner.scan(side == .source ? pair.source:pair.target,device:side == .source ? pair.sourceDevice:pair.targetDevice,cancelled:cancelled)
+        try check(pair,cancelled)
+        return result
+    }
+    /// Validate destination-compatible exact spellings and reject ambiguous paths.
+    private func validPaths(_ entries:[String:FileStamp])throws {
+        var folds=Set<String>()
+        for path in entries.keys {
+            guard WindowsPathSafety.validRelativePath(path),folds.insert(WindowsPathSafety.comparisonFold(path)).inserted else {
+                throw LiteError.blocked("Nome incompatibile o ambiguo: "+path)
+            }
+        }
+    }
+    /// Full archive verification; no filesystem writes except the local DB.
+    /// On any incomplete scan the previous snapshot stays intact.
+    public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in})throws->MirrorResult {
+        try acquire();defer{operation.unlock()}
+        var result=MirrorResult()
+        for (config,pair) in try pairs(configuration) {
+            let previous=try read(config,pair)
+            let source=try scan(pair,.source,cancelled,onScan)
+            let target=try scan(pair,.destination,cancelled,onScan)
+            try validPaths(target)
+            var rows:[String:SnapshotEntry]=[:]
+            for (path,actual) in target {
+                var proof:FileStamp?
+                if let observed=source[path], observed.kind == .file, observed.metadataMatches(actual) {
+                    if let old=previous?.entries[path] {
+                        if old.target==actual && old.sourceProof==observed { proof=observed }
+                    } else if previous==nil { proof=observed }
+                }
+                rows[path]=SnapshotEntry(target:actual,sourceProof:proof)
+            }
+            try check(pair,cancelled)
+            try db.replace(config.id,binding:pair.binding,entries:rows)
+            result.sourceEntries+=source.count;result.destinationEntries+=target.count
+            try db.log(config.id,"verifica","sorgente=\(source.count) destinazione=\(target.count)")
+        }
+        return result
+    }
+
+    /// Build a complete local rename plan first. No suffix invention, no
+    /// overwrite, no rename on the server. Deepest paths first.
+    private func rectify(_ items:[String:FileStamp],pair:BoundPair,cancelled:()->Bool)throws->Int {
+        var names:[String:Set<String>]=[:]
+        var moves:[(String,String,FileStamp)]=[]
+        for (path,stamp) in items {
+            let parts=path.split(separator:"/").map(String.init), leaf=parts.last!
+            let parent=parts.dropLast().joined(separator:"/")
+            let proposed:String
+            if WindowsPathSafety.validComponent(leaf) { proposed=leaf }
+            else {
+                guard let name=NameRectification.proposedName(leaf) else {
+                    throw LiteError.blocked("Nome da correggere manualmente: "+path)
+                }
+                proposed=name
+                moves.append((path,name,stamp))
+            }
+            guard names[parent,default:[]].insert(WindowsPathSafety.comparisonFold(proposed)).inserted else {
+                throw LiteError.blocked("Collisione dopo rettifica: "+path)
+            }
+        }
+        for (path,new,original) in moves.sorted(by:{ $0.0.split(separator:"/").count > $1.0.split(separator:"/").count }) {
+            try check(pair,cancelled)
+            guard let parent=try parentOf(path,root:pair.source,device:pair.sourceDevice,requireValid:false),
+                  let current=try parent.item(),current.sameObject(original),
+                  original.kind == .directory || current==original else { throw MountedCopyError.sourceChanging }
+            let listed=try FileManager.default.contentsOfDirectory(atPath:parent.url.path)
+            guard !listed.contains(where:{ !exact($0,parent.name) && WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(new) }) else {
+                throw MountedCopyError.destinationConflict
+            }
+            let rc=try parent.withFD{fd in parent.name.withCString{old in new.withCString{renameatx_np(fd,old,fd,$0,UInt32(RENAME_EXCL))}}}
+            guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+            let final=try FileStamp(rawStat(parent.url.appendingPathComponent(new)))
+            guard final.sameObject(original) else { throw MountedCopyError.sourceChanging }
+        }
+        return moves.count
+    }
+    private struct Plan {
+        let config:MirrorPair
+        let pair:BoundPair
+        let source:[String:FileStamp]
+        let target:[String:SnapshotEntry]
+        let directories:[String]
+        let copies:[String]
+        let deletes:[String]
+    }
+    private func shallow(_ a:String,_ b:String)->Bool {
+        let x=a.split(separator:"/").count,y=b.split(separator:"/").count
+        return x==y ? a<b : x<y
+    }
+    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult)throws->Plan {
+        guard let saved=try read(config,pair),!saved.dirty else {
+            throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
+        }
+        var source=try scan(pair,.source,cancelled,onScan)
+        let renamed=try rectify(source,pair:pair,cancelled:cancelled)
+        result.renamed+=renamed
+        if renamed>0 { source=try scan(pair,.source,cancelled,onScan) }
+        try validPaths(source)
+        let target=saved.entries
+        var targetFold:[String:String]=[:]
+        for (path,_) in target {
+            let key=WindowsPathSafety.folded(path)
+            guard targetFold.updateValue(path,forKey:key)==nil else { throw MountedCopyError.destinationConflict }
+        }
+        var dirs:[String]=[],copies:[String]=[],deletes:[String]=[]
+        let now=Date().timeIntervalSince1970
+        for (path,item) in source {
+            if let alias=targetFold[WindowsPathSafety.folded(path)],!exact(alias,path) {
+                throw LiteError.blocked("Rinomina solo maiuscole/Unicode o alias sul server: "+path)
+            }
+            if let old=target[path],old.target.kind != item.kind {
+                throw LiteError.blocked("Sostituzione file/cartella da verificare manualmente: "+path)
+            }
+            if item.kind == .directory {
+                if target[path]==nil { dirs.append(path) }
+            } else if target[path]?.sourceProof != item {
+                if now-item.stableSince<age { result.skippedUnstable+=1 }
+                else { copies.append(path) }
+            }
+        }
+        for path in target.keys where source[path]==nil { deletes.append(path) }
+        // Conservative initial threshold: no unattended empty-root or mass purge.
+        if !deletes.isEmpty && (source.isEmpty || deletes.count>=1000 || (deletes.count>=100 && Double(deletes.count)/Double(max(target.count,1))>=0.2)) {
+            throw LiteError.blocked("Protezione cancellazioni massive: \(deletes.count) su \(target.count). Nessuna scrittura sul server per questo ciclo.")
+        }
+        result.sourceEntries+=source.count;result.destinationEntries+=target.count
+        return Plan(config:config,pair:pair,source:source,target:target,directories:dirs.sorted(by:shallow),copies:copies.sorted(),deletes:deletes.sorted{shallow($1,$0)})
+    }
+    private func expectedTarget(_ old:SnapshotEntry?,actual:FileStamp?)throws {
+        guard old?.target==actual else { throw MountedCopyError.destinationChanging }
+    }
+    private func createDirectory(_ path:String,plan:Plan,cancelled:()->Bool)throws->SnapshotEntry {
+        let p=plan.pair
+        try check(p,cancelled)
+        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice),
+              try parent.item()==nil,
+              let sourceParent=try parentOf(path,root:p.source,device:p.sourceDevice),
+              let current=try sourceParent.item(),let expected=plan.source[path],
+              current.sameObject(expected),current.kind == .directory else { throw MountedCopyError.destinationConflict }
+        let rc=try parent.withFD{fd in parent.name.withCString{mkdirat(fd,$0,0o777)}}
+        guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        try check(p,cancelled)
+        guard let actual=try parent.item(),actual.kind == .directory else { throw MountedCopyError.destinationChanging }
+        return SnapshotEntry(target:actual,sourceProof:nil)
+    }
+    private func staging(_ pair:BoundPair)throws->URL {
+        let root=pair.target
+        let access=SafeParent(url:root,name:LiteScanner.staging,device:pair.targetDevice,stamp:try FileStamp(rawStat(root)))
+        if let existing=try access.item() {
+            guard existing.kind == .directory else { throw MountedCopyError.unsafeFile }
+        } else {
+            let rc=try access.withFD{fd in LiteScanner.staging.withCString{mkdirat(fd,$0,0o700)}}
+            guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        }
+        let url=root.appendingPathComponent(LiteScanner.staging,isDirectory:true)
+        guard try rawStat(url).st_dev==pair.targetDevice else { throw MountedCopyError.volumeChanged }
+        return url
+    }
+    private func copy(_ path:String,plan:Plan,cancelled:()->Bool)throws->SnapshotEntry {
+        let p=plan.pair
+        try check(p,cancelled)
+        guard let source=try parentOf(path,root:p.source,device:p.sourceDevice),
+              let target=try parentOf(path,root:p.target,device:p.targetDevice),
+              let expected=plan.source[path],expected.kind == .file,
+              try source.item()==expected else { throw MountedCopyError.sourceChanging }
+        try expectedTarget(plan.target[path],actual:target.item())
+        let sourceURL=source.url.appendingPathComponent(source.name)
+        let scratch=try staging(p)
+        let scratchStamp=try FileStamp(rawStat(scratch))
+        let temporary=UUID().uuidString+".partial"
+        let staged=scratch.appendingPathComponent(temporary)
+        let stagingParent=SafeParent(url:scratch,name:temporary,device:p.targetDevice,stamp:scratchStamp)
+        guard try stagingParent.item()==nil else { throw MountedCopyError.destinationConflict }
+        // Keep uncertain scratch files isolated after interruption. Never
+        // remove an unverified temporary or publish over an unknown target.
+        try transfer.copy(source:sourceURL,staging:staged,shouldContinue:{ !cancelled() },progress:{_,_ in})
+        try FileManager.default.setAttributes([.modificationDate:Date(timeIntervalSince1970:expected.modified)],ofItemAtPath:staged.path)
+        try check(p,cancelled)
+        guard try source.item()==expected,let ready=try stagingParent.item(),
+              ready.kind == .file,ready.size==expected.size,
+              abs(ready.modified-expected.modified)<=2 else { throw MountedCopyError.stagingIncomplete }
+        try expectedTarget(plan.target[path],actual:target.item())
+        let rc=try stagingParent.withFD{from in try target.withFD{to in
+            temporary.withCString{a in target.name.withCString{b in
+                if plan.target[path]==nil { return renameatx_np(from,a,to,b,UInt32(RENAME_EXCL)) }
+                return renameat(from,a,to,b)
+            }}
+        }}
+        guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        try check(p,cancelled)
+        guard let actual=try target.item(),actual.kind == .file,actual.size==expected.size,
+              actual.sameObject(ready),abs(actual.modified-expected.modified)<=2,
+              try source.item()==expected else { throw MountedCopyError.destinationChanging }
+        return SnapshotEntry(target:actual,sourceProof:expected)
+    }
+    private func delete(_ path:String,plan:Plan,cancelled:()->Bool)throws {
+        let p=plan.pair
+        try check(p,cancelled)
+        if let source=try parentOf(path,root:p.source,device:p.sourceDevice),try source.item() != nil {
+            throw MountedCopyError.sourceChanging
+        }
+        guard let old=plan.target[path] else { throw MountedCopyError.destinationConflict }
+        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice),
+              let actual=try parent.item() else {
+            // Confirmed exact absence on still-bound destination is safe.
+            try check(p,cancelled);return
+        }
+        guard old.target.kind == .directory ? actual.sameObject(old.target) : actual==old.target else {
+            throw MountedCopyError.destinationChanging
+        }
+        // Reconfirm absence immediately before deleting; never recursively
+        // remove directories, including unexpected server-side children.
+        if let source=try parentOf(path,root:p.source,device:p.sourceDevice),try source.item() != nil {
+            throw MountedCopyError.sourceChanging
+        }
+        try check(p,cancelled)
+        let rc=try parent.withFD{fd in parent.name.withCString{unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)}}
+        guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        try check(p,cancelled)
+        guard try parent.item()==nil else { throw MountedCopyError.destinationChanging }
+    }
+    /// One-way incremental mirror. No recursive destination enumeration:
+    /// only source scans and exact checks on parents/paths being mutated.
+    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in})throws->MirrorResult {
+        try acquire();defer{operation.unlock()}
+        var result=MirrorResult()
+        var plans:[Plan]=[]
+        for (config,pair) in try pairs(configuration) {
+            plans.append(try prepare(config,pair,cancelled,onScan,&result))
+        }
+        var dirty=Set<UUID>()
+        func begin(_ id:UUID)throws {
+            if !dirty.contains(id) { try db.dirty(id,true);dirty.insert(id) }
+        }
+        do {
+            // Across ALL mappings, publish new copies before any delete.
+            // A move between source folders never deletes the old mirror
+            // merely because the new mirror has not been processed yet.
+            for plan in plans {
+                for path in plan.directories {
+                    try check(plan.pair,cancelled);try begin(plan.config.id)
+                    try db.put(plan.config.id,path,createDirectory(path,plan:plan,cancelled:cancelled));result.createdDirectories+=1
+                }
+                for path in plan.copies {
+                    try check(plan.pair,cancelled);try begin(plan.config.id)
+                    try db.put(plan.config.id,path,copy(path,plan:plan,cancelled:cancelled));result.copied+=1
+                }
+            }
+            if mirrorEnabled && result.skippedUnstable==0 {
+                for plan in plans {
+                    for path in plan.deletes {
+                        try check(plan.pair,cancelled);try begin(plan.config.id)
+                        try delete(path,plan:plan,cancelled:cancelled)
+                        try db.remove(plan.config.id,path);result.deleted+=1
+                    }
+                }
+            }
+            for plan in plans { try check(plan.pair,cancelled) }
+            for id in dirty { try db.dirty(id,false) }
+            for plan in plans {
+                try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
+            }
+        } catch {
+            // Already committed rows remain recorded. Dirty stays set until
+            // a complete successful verification, including after a crash.
+            for plan in plans { try? db.log(plan.config.id,"interruzione","Verificare eventuale snapshot non confermato") }
+            throw error
+        }
+        return result
+    }
+}

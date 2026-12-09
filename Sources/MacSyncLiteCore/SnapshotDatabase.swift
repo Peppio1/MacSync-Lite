@@ -8,7 +8,7 @@ struct SavedPair {
     let entries:[String:SnapshotEntry]
 }
 final class SnapshotDatabase {
-    private let db:OpaquePointer
+    private var db:OpaquePointer?
     private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
     init(_ url:URL) throws {
         var handle:OpaquePointer?
@@ -25,9 +25,9 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
                 """)
-        } catch { sqlite3_close(handle); throw error }
+        } catch { sqlite3_close(handle);db=nil;throw error }
     }
-    deinit { sqlite3_close(db) }
+    deinit { if let db { sqlite3_close(db) } }
     private func failure()->JournalError { .database("SQLite: "+String(cString:sqlite3_errmsg(db))) }
     private func exec(_ sql:String)throws {
         guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else { throw failure() }

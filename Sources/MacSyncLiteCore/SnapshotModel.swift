@@ -112,13 +112,13 @@ struct SafeParent {
     let name:String
     let device:dev_t
     let stamp:FileStamp
-    func withFD<T>(_ action:(Int32)->T) throws -> T {
+    func withFD<T>(_ action:(Int32)throws->T) throws -> T {
         let fd=url.path.withCString{Darwin.open($0,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)}
         guard fd>=0 else { throw MountedCopyError.rootUnavailable }
         defer { Darwin.close(fd) }
         var s=stat()
         guard fstat(fd,&s)==0,s.st_dev==device,try FileStamp(s).sameObject(stamp) else { throw MountedCopyError.volumeChanged }
-        return action(fd)
+        return try action(fd)
     }
     func item() throws -> FileStamp? {
         let names=try FileManager.default.contentsOfDirectory(atPath:url.path)
