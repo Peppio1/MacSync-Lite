@@ -30,6 +30,7 @@ public struct MirrorResult: Sendable, Equatable {
     public var deleted=0
     public var renamed=0
     public var skippedUnstable=0
+    public var recoveredOperations=0
     public init() {}
 }
 /// Metadata totals exclude the configured roots and technical files.

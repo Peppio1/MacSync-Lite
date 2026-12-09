@@ -25,6 +25,7 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_pending(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE,payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_capacity(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS lite_event_cycle_kind ON lite_event(cycle,kind,id);
@@ -135,6 +136,7 @@ final class SnapshotDatabase {
                 guard sqlite3_bind_double(s,3,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
                 try done(s)
             }
+            try clearPending(id)
             try statement("DELETE FROM lite_entry WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
             try statement("INSERT INTO lite_entry VALUES(?,?,?)"){s in
                 let encoder=JSONEncoder()
@@ -158,10 +160,45 @@ final class SnapshotDatabase {
             try bind(JSONEncoder().encode(values),1,s);try done(s)
         }
     }
-    func beginCapacityMutation(_ id:UUID,capacities:[DestinationCapacity])throws {
+    func pending()throws->[MutationIntent] {
+        try statement("SELECT payload FROM lite_pending"){s in
+            var rows:[MutationIntent]=[]
+            while true{
+                let rc=sqlite3_step(s)
+                if rc==SQLITE_DONE{return rows}
+                guard rc==SQLITE_ROW else{throw failure()}
+                rows.append(try JSONDecoder().decode(MutationIntent.self,from:blob(s,0)))
+            }
+        }
+    }
+    func pending(_ id:UUID)throws->MutationIntent?{
+        try statement("SELECT payload FROM lite_pending WHERE pair=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return try JSONDecoder().decode(MutationIntent.self,from:blob(s,0))
+        }
+    }
+    private func storePending(_ intent:MutationIntent)throws {
+        try statement("INSERT OR REPLACE INTO lite_pending(pair,payload) VALUES(?,?)"){s in
+            try bind(intent.pair.uuidString,1,s);try bind(JSONEncoder().encode(intent),2,s);try done(s)
+        }
+    }
+    private func clearPending(_ id:UUID)throws{
+        try statement("DELETE FROM lite_pending WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
+    }
+    func markQuiescent(_ id:UUID)throws {
+        guard var intent=try pending(id) else{return}
+        intent.quiescent=true
+        try storePending(intent)
+    }
+    func beginMutation(_ intent:MutationIntent,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
-            try dirty(id,true)
-            try saveCapacities(capacities)
+            guard try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in verifica")}
+            try dirty(intent.pair,true)
+            try storePending(intent)
+            if let capacities {try saveCapacities(capacities)}
         }
     }
     func dirty(_ id:UUID,_ value:Bool)throws {
@@ -181,10 +218,12 @@ final class SnapshotDatabase {
     }
     func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
+            if let intent=try pending(id),intent.path != path {throw LiteError.blocked("Percorso di completamento diverso dall'operazione registrata")}
             if let entry { try put(id,path,entry) }
             else { try remove(id,path) }
             if let event {try appendEvent(event)}
             if let capacities {try saveCapacities(capacities)}
+            try clearPending(id)
             try dirty(id,false)
         }
     }

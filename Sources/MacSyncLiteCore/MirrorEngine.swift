@@ -12,6 +12,7 @@ public final class MirrorEngine {
     private let age:TimeInterval
     private let expectedDestinations:[String:DirectoryBinding]
     private let operation=NSLock()
+    private let bootSession=MutationIntent.currentBootSession()
     public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:]) throws {
         state=stateDirectory.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -24,6 +25,11 @@ public final class MirrorEngine {
         guard operation.try() else { throw LiteError.blocked("Operazione già in corso") }
         do { try lock.verifyHeld(at:state.appendingPathComponent("lite.lock")) }
         catch { operation.unlock();throw error }
+    }
+    private func requireQuiescent()throws{
+        guard try db.pending().allSatisfy({$0.safeToInspect(currentBoot:bootSession)}) else {
+            throw LiteError.blocked("Trasferimento interrotto da arresto anomalo: riavviare il Mac per garantire la terminazione di Rclone prima di riprendere")
+        }
     }
     private func check(_ pair:BoundPair,_ cancelled:()->Bool) throws {
         if cancelled() { throw SeedVerificationError.cancelled }
@@ -61,6 +67,7 @@ public final class MirrorEngine {
     /// Caller must revoke mirror authorization before invoking this method.
     public func rebindExistingSMB(_ previous:[MirrorPair],to proposed:[MirrorPair])throws {
         try acquire();defer{operation.unlock()}
+        try requireQuiescent()
         guard previous.count==proposed.count,Set(previous.map(\.id)).count==previous.count,
             Set(previous.map(\.id))==Set(proposed.map(\.id)) else{throw MountedCopyError.invalidMapping}
         let oldByID=Dictionary(uniqueKeysWithValues:previous.map{($0.id,$0)})
@@ -129,6 +136,7 @@ public final class MirrorEngine {
     /// On any incomplete scan the previous snapshot stays intact.
     public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
+        try requireQuiescent()
         var result=MirrorResult()
         var sourceTotals=ArchiveTotals(),destinationTotals=ArchiveTotals()
         let bound=try pairs(configuration)
@@ -197,6 +205,7 @@ public final class MirrorEngine {
         }
         if needsBaseline{return try verifyArchive(configuration,cancelled:cancelled,onScan:onScan,onProgress:onProgress)}
         try acquire();defer{operation.unlock()}
+        try requireQuiescent()
         var totals=ArchiveTotals()
         var result=MirrorResult()
         let bound=try pairs(configuration)
@@ -275,6 +284,89 @@ public final class MirrorEngine {
         let directories:[String]
         let copies:[String]
         let deletes:[String]
+    }
+    private func intent(_ plan:Plan,_ path:String,_ kind:MutationIntent.Kind)->MutationIntent {
+        var ancestors:[String:FileStamp]=[:],prefix=""
+        for component in path.split(separator:"/").dropLast() {
+            prefix=prefix.isEmpty ? String(component):prefix+"/"+component
+            if let stamp=plan.source[prefix]{ancestors[prefix]=stamp}
+        }
+        return MutationIntent(pair:plan.config.id,path:path,kind:kind,previous:plan.target[path],source:plan.source[path],sourceParents:ancestors,bootSession:bootSession)
+    }
+    /// Reconcile an interrupted operation without changing the server.
+    /// Then the usual source scan builds a fresh plan from confirmed state.
+    private func recover(_ config:MirrorPair,_ pair:BoundPair,cancelled:()->Bool,onProgress:(LiteProgress)->Void,cycle:UUID?,result:inout MirrorResult)throws {
+        guard let pending=try db.pending(config.id) else{return}
+        guard pending.safeToInspect(currentBoot:bootSession),
+              let saved=try read(config,pair),saved.dirty,
+              saved.entries[pending.path]==pending.previous else{
+            throw LiteError.blocked("Operazione incerta non riconciliabile: eseguire Verifica archivio")
+        }
+        let path=pending.path
+        onProgress(LiteProgress(phase:"Recupero operazione interrotta",path:pair.target.lastPathComponent+"/"+path))
+        try check(pair,cancelled)
+        guard let target=try parentOf(path,root:pair.target,device:pair.targetDevice,expectedDirectory:{saved.entries[$0]?.target}) else{
+            throw LiteError.blocked("Cartella di destinazione non riconoscibile: eseguire Verifica archivio")
+        }
+        let actual=try target.item()
+        var entry=pending.previous
+        var event:LiteFileEvent.Kind?
+        var message="Operazione non pubblicata; ripianificazione"
+        if actual==pending.previous?.target {
+            // Previous state still intact (including a new path still absent).
+            // Retry from the fresh plan, not from stale operations.
+        } else if pending.kind == .delete,actual==nil,pending.previous != nil {
+            entry=nil;event = .deleted;message="Recupero: cancellazione già confermata"
+        } else if pending.kind != .delete,let actual,let expected=pending.source,
+                  let source=try parentOf(path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}) {
+            if pending.kind == .copy,
+               try source.item()==expected,
+               expected.metadataMatches(actual),
+               try MutationIntent.equalContents(source:source,expected:expected,target:target,actual:actual,cancelled:cancelled) {
+                entry=SnapshotEntry(target:actual,sourceProof:expected)
+                event=pending.previous==nil ? .new:.updated
+                message="Recupero: contenuto già trasferito verificato byte per byte"
+            } else if pending.kind == .directory,pending.previous==nil,
+                      expected.kind == .directory,actual.kind == .directory,
+                      let current=try source.item(),current.sameObject(expected),
+                      try FileManager.default.contentsOfDirectory(atPath:target.url.appendingPathComponent(target.name).path).isEmpty {
+                // Adopt only a newly observed empty directory. Unknown children
+                // could otherwise disappear from the snapshot.
+                entry=SnapshotEntry(target:actual,sourceProof:nil)
+                event = .new;message="Recupero: cartella vuota già creata"
+            } else {
+                throw LiteError.blocked("Contenuto o identità non confermabili per "+path+": eseguire Verifica archivio")
+            }
+            guard let sourceAfter=try parentOf(path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}),
+                  let current=try sourceAfter.item(),
+                  expected.kind == .directory ? current.sameObject(expected):current==expected else{
+                throw MountedCopyError.sourceChanging
+            }
+        } else {
+            throw LiteError.blocked("Destinazione modificata o stato incerto per "+path+": eseguire Verifica archivio")
+        }
+        try check(pair,cancelled)
+        guard let confirmed=try parentOf(path,root:pair.target,device:pair.targetDevice,expectedDirectory:{saved.entries[$0]?.target}),
+              try confirmed.item()==actual else{throw MountedCopyError.destinationChanging}
+        let detail:LiteFileEvent?
+        if let cycle,let event {
+            detail=LiteFileEvent(cycle:cycle,kind:event,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:entry?.target.kind == .file ? entry?.target.size:nil,message:message)
+        } else {detail=nil}
+        // Retain the reserved capacity on uncertain operations, even when
+        // retrying: Rclone may have left an unindexed temporary on the server.
+        try db.complete(config.id,path:path,entry:entry,event:detail)
+        try db.log(config.id,"recupero",message)
+        if let event {
+            switch event {
+            case .new:
+                if entry?.target.kind == .directory {result.createdDirectories+=1}
+                else {result.newFiles+=1;result.copied+=1}
+            case .updated:result.updatedFiles+=1;result.copied+=1
+            case .deleted:result.deleted+=1
+            default:break
+            }
+            result.recoveredOperations+=1
+        }
     }
     private func shallow(_ a:String,_ b:String)->Bool {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
@@ -496,6 +588,7 @@ public final class MirrorEngine {
     /// only source scans and exact checks on parents/paths being mutated.
     public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in},cycle:UUID?=nil,retainedCycles:[UUID]?=nil)throws->MirrorResult {
         try acquire();defer{operation.unlock()}
+        try requireQuiescent()
         if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
         var result=MirrorResult()
         var plans:[Plan]=[]
@@ -509,6 +602,7 @@ public final class MirrorEngine {
                 if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
                     throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
                 }
+                try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
                 plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress,cycle:cycle))
             }
             // Simulate the real execution order before any server mutation.
@@ -544,13 +638,14 @@ public final class MirrorEngine {
         }
         // Persist intent for exactly one operation. Completion updates the
         // corresponding row and clears the intent in a single transaction.
-        func begin(_ id:UUID)throws { try db.dirty(id,true) }
-        func reserve(_ plan:Plan,_ amount:Int64)throws {
-            let v=plan.pair.binding.target.volume
-            try DestinationCapacity.debit(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,amount:amount)
-            // Persist reservation atomically with dirty intent. A crash or
-            // uncertain transfer cannot restore capacity optimistically.
-            try db.beginCapacityMutation(plan.config.id,capacities:capacities)
+        var activeIntent:UUID?
+        func begin(_ plan:Plan,_ path:String,_ kind:MutationIntent.Kind,amount:Int64?=nil)throws {
+            if let amount {
+                let v=plan.pair.binding.target.volume
+                try DestinationCapacity.debit(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,amount:amount)
+            }
+            try db.beginMutation(intent(plan,path,kind),capacities:amount==nil ? nil:capacities)
+            activeIntent=plan.config.id
         }
         var phase="preparazione"
         let allowDeletes=mirrorEnabled && result.skippedUnstable==0
@@ -583,9 +678,10 @@ public final class MirrorEngine {
                     phase="creazione cartella"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Creazione cartelle",plan.pair.source.lastPathComponent+"/"+path)
-                    try check(plan.pair,cancelled);try reserve(plan,DestinationCapacity.overhead)
+                    try check(plan.pair,cancelled);try begin(plan,path,.directory,amount:DestinationCapacity.overhead)
                     let created=try createDirectory(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic)
                     try db.complete(plan.config.id,path:path,entry:created,event:event(.new,plan,path,message:details("Cartella creata")))
+                    activeIntent=nil
                     plan.target[path]=created
                     result.createdDirectories+=1;result.destinationEntries+=1;completed+=1
                 }
@@ -595,7 +691,7 @@ public final class MirrorEngine {
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
                     let incoming=plan.source[path]!.size,previous=plan.target[path]?.target.size ?? 0
-                    try check(plan.pair,cancelled);try reserve(plan,DestinationCapacity.charge(size:incoming))
+                    try check(plan.pair,cancelled);try begin(plan,path,.copy,amount:DestinationCapacity.charge(size:incoming))
                     let displayPath=plan.pair.source.lastPathComponent+"/"+path
                     var lastSampleBytes:Int64=0,lastSampleSeconds:Double=0
                     let copied=try copy(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic,progress:{ sampleBytes,sampleSeconds in
@@ -607,6 +703,7 @@ public final class MirrorEngine {
                     let v=plan.pair.binding.target.volume
                     try DestinationCapacity.releaseReplacement(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,incoming:incoming,previous:previous)
                     try db.complete(plan.config.id,path:path,entry:copied,event:event(plan.target[path]==nil ? .new:.updated,plan,path,bytes:copied.target.size,message:details()),capacities:capacities)
+                    activeIntent=nil
                     if plan.target[path]==nil { result.destinationEntries+=1;result.newFiles+=1 }
                     else {result.updatedFiles+=1}
                     plan.target[path]=copied
@@ -624,9 +721,9 @@ public final class MirrorEngine {
                         phase="cancellazione"
                         activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                         report("Cancellazioni",plan.pair.target.lastPathComponent+"/"+path)
-                        try check(plan.pair,cancelled);try begin(plan.config.id)
+                        try check(plan.pair,cancelled);try begin(plan,path,.delete)
                         try delete(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic)
-                        try db.complete(plan.config.id,path:path,entry:nil,event:event(.deleted,plan,path,message:details(plan.target[path]?.target.kind == .directory ? "Cartella eliminata":"File eliminato")));result.deleted+=1;result.destinationEntries-=1;completed+=1
+                        try db.complete(plan.config.id,path:path,entry:nil,event:event(.deleted,plan,path,message:details(plan.target[path]?.target.kind == .directory ? "Cartella eliminata":"File eliminato")));activeIntent=nil;result.deleted+=1;result.destinationEntries-=1;completed+=1
                     }
                 }
             }
@@ -639,6 +736,10 @@ public final class MirrorEngine {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
             }
         } catch {
+            // All transfer methods are synchronous, and Rclone waits for its
+            // child to exit before throwing. A force-kill/crash cannot reach
+            // this marker, so it remains blocked until a verified new boot.
+            if let activeIntent {try? db.markQuiescent(activeIntent)}
             if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:activePath,sourceRoot:activeSource,destinationRoot:activeTarget,message:details(phase+": "+error.localizedDescription)))}
             // Already committed rows remain recorded. Only an operation
             // whose completion was not committed leaves its pair dirty.

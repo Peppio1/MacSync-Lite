@@ -375,6 +375,7 @@ private final class Cancellation: @unchecked Sendable {
                         self.result=value
                         if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows;self.saveArchive()}
                         self.status=value.skippedUnstable>0 ? "Copie completate; file in modifica rimandati e cancellazioni sospese." : "Sincronizzazione completata."
+                        if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
                     }
                 case .failure(let error):
                     if scheduledAudit {self.auditFailureDate=now}
