@@ -1,5 +1,9 @@
 name: Publish signed MacSync-Lite v0.1.0
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-lite-v010.yml'
   workflow_dispatch:
     inputs:
       validation_run:
@@ -18,14 +22,14 @@ concurrency:
   cancel-in-progress: false
 jobs:
   sign:
-    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main'
+    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event.head_commit.message == 'Publish validated MacSync-Lite v0.1.0 with independent Sparkle signing')
     runs-on: macos-15-intel
     timeout-minutes: 20
     environment: macsync-lite-release
     env:
       GH_TOKEN: ${{ github.token }}
-      RUN_ID: ${{ inputs.validation_run }}
-      ARTIFACT_ID: ${{ inputs.artifact_id }}
+      RUN_ID: ${{ inputs.validation_run || '48406300290' }}
+      ARTIFACT_ID: ${{ inputs.artifact_id || '16336504036' }}
     steps:
       - uses: actions/checkout@v5
         with:
