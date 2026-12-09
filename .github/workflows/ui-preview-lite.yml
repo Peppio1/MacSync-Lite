@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
+      - 'Sources/MacSyncLite/**'
+      - 'Sources/MacSyncLiteCore/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,19 +37,22 @@ jobs:
           framework="$(find .build/artifacts -type d -path '*/macos-*/Sparkle.framework' -print -quit)"
           test -d "$framework"
           ditto "$framework" "$app/Contents/Frameworks/Sparkle.framework"
+          mkdir -p "$app/Contents/Resources"
+          swift Packaging/icon.swift "$RUNNER_TEMP/MacSyncLite.iconset"
+          iconutil -c icns "$RUNNER_TEMP/MacSyncLite.iconset" -o "$app/Contents/Resources/MacSyncLite.icns"
           cp Packaging/Info.plist "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set CFBundleIdentifier org.macsync-lite.ci.capture' "$app/Contents/Info.plist"
           codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/MacSyncLite" 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
-          grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
+          grep -F 'LITE_NATIVE_UI_CAPTURE three_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
           git restore -- Sources/MacSyncLite/LiteApp.swift
           git diff --exit-code
-          for name in 01-primo-avvio-chiaro 02-primo-avvio-scuro 03-configurato-chiaro 04-configurato-scuro 05-finestra-compatta 06-sincronizzazione-in-corso; do
+          for name in 01-panoramica-chiaro 02-registro-chiaro 03-impostazioni-chiaro; do
             test -s "$LITE_UI_CAPTURE_DIR/$name.png"
             sips -g pixelWidth -g pixelHeight "$LITE_UI_CAPTURE_DIR/$name.png"
           done
-          test "$(find "$LITE_UI_CAPTURE_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')" = 6
+          test "$(find "$LITE_UI_CAPTURE_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')" = 3
       - uses: actions/upload-artifact@v4
         with:
           name: MacSync-Lite-native-UI

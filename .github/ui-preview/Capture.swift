@@ -8,45 +8,39 @@
         let directory=URL(fileURLWithPath:output,isDirectory:true)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
         _=NSApplication.shared
-        let now=Date(timeIntervalSince1970:1796839800)
+        let now=Date()
         let model=Model(previewOnly:true)
         let updates=SoftwareUpdateController(previewOnly:true)
         let updatesConfigured=true
-        func content()->some View {
-            // ACTUAL_WINDOW_CONTENT
+        let login=LaunchAtLoginController(previewOnly:true)
+        func content(_ page:LitePage)->some View {
+            Dashboard(model:model,updates:updates,login:login,updatesConfigured:updatesConfigured,initialPage:page)
         }
-        try render(content(),name:"01-primo-avvio-chiaro",scheme:.light,width:940,height:790,directory:directory)
-        try render(content(),name:"02-primo-avvio-scuro",scheme:.dark,width:940,height:790,directory:directory)
         model.settings.pairs=[
             MirrorPair(source:"/Users/demo/Pictures/Foto_da_editare",destination:"/Volumes/Condivisione_Foto/Foto_da_editare"),
             MirrorPair(source:"/Users/demo/Pictures/Foto_caricate",destination:"/Volumes/Condivisione_Foto/Foto_caricate")
         ]
+        model.settings.calendarPlan=LiteCalendarPlan()
         model.settings.auditEnabled=true
         model.settings.syncEnabled=true
         model.settings.mirror=true
         model.settings.rectify=true
         model.nextAudit=now.addingTimeInterval(86400*5)
-        model.nextSync=now.addingTimeInterval(300)
+        model.nextSync=now.addingTimeInterval(86400)
         model.lastAudit=now.addingTimeInterval(-3600)
         model.lastSync=now
         var result=MirrorResult()
-        result.sourceEntries=200000
-        result.destinationEntries=199987
-        result.copied=25
-        result.createdDirectories=2
-        result.deleted=3
-        result.renamed=1
+        result.sourceEntries=200000;result.destinationEntries=199987
+        result.copied=25;result.createdDirectories=2;result.deleted=3;result.renamed=1;result.skippedUnstable=0
         model.result=result
         model.status="Sincronizzazione completata."
-        model.log=["9 dic 2026, 18:10:00 — Sincronizzazione completata.","9 dic 2026, 17:10:00 — Verifica completata. Snapshot aggiornato."]
-        try render(content(),name:"03-configurato-chiaro",scheme:.light,width:1180,height:1080,directory:directory)
-        try render(content(),name:"04-configurato-scuro",scheme:.dark,width:1180,height:1080,directory:directory)
-        try render(content(),name:"05-finestra-compatta",scheme:.light,width:820,height:660,directory:directory)
-        model.busy=true
-        model.result=nil
-        model.status="Sincronizzazione in corso…"
-        try render(content(),name:"06-sincronizzazione-in-corso",scheme:.light,width:1180,height:1080,directory:directory)
-        print("LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true")
+        let completed=LiteCycleRecord(kind:"Sincronizzazione",started:now.addingTimeInterval(-84),finished:now,level:"Completato",message:model.status,counts:LiteCounts(result))
+        model.lastCycle=completed
+        model.records=[completed,LiteCycleRecord(kind:"Verifica archivio",started:now.addingTimeInterval(-3660),finished:now.addingTimeInterval(-3600),level:"Completato",message:"Verifica completata. Snapshot aggiornato.",counts:nil),LiteCycleRecord(kind:"Sincronizzazione",started:now.addingTimeInterval(-7200),finished:now.addingTimeInterval(-7100),level:"Avviso",message:"Destinazione SMB temporaneamente non disponibile. Operazioni sospese.",counts:nil)]
+        try render(content(.overview),name:"01-panoramica-chiaro",scheme:.light,width:1180,height:820,directory:directory)
+        try render(content(.logs),name:"02-registro-chiaro",scheme:.light,width:1180,height:820,directory:directory)
+        try render(content(.settings),name:"03-impostazioni-chiaro",scheme:.light,width:1180,height:820,directory:directory)
+        print("LITE_NATIVE_UI_CAPTURE three_png=true exact_production_views=true test_fixtures=true")
     }
     private static func render<V:View>(_ content:V,name:String,scheme:ColorScheme,width:Int,height:Int,directory:URL)throws {
         let rect=NSRect(x:0,y:0,width:CGFloat(width),height:CGFloat(height))
