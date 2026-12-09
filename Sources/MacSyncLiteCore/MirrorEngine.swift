@@ -611,7 +611,9 @@ public final class MirrorEngine {
                     else {result.updatedFiles+=1}
                     plan.target[path]=copied
                     result.copied+=1;completed+=1;bytes+=max(0,copied.target.size)
-                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path,force:true)
+                    // Clear a live rate promptly; small files without a sample
+                    // keep the normal throttling instead of flooding the UI.
+                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path,force:lastSampleSeconds>0)
                 }
                 plans[index]=plan
             }

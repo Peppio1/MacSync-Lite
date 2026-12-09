@@ -298,32 +298,36 @@ final class TransferSupplementTests:XCTestCase {
         try lab{l in
             let fm=FileManager.default,helper=l.base.appendingPathComponent("stats-helper")
             try write(Data([1,2,3,4]),"file.psd",under:l.source)
-            let script="""
-            #!/bin/sh
-            /bin/sleep 0.6
-            printf '%s\\n' '{"stats":{"bytes":2,"elapsedTime":1.0}}' >&2
-            /bin/sleep 0.6
-            printf '%s\\n' '{"stats":{"bytes":4,"elapsedTime":2.0}}' >&2
-            printf '%s\\n' '{"level":"error","msg":"permission denied /private/SENSITIVE-TEST-PATH"}' >&2
-            exit 7
-            """
+            // Deterministic two-second subprocess, with newline-terminated JSON.
+            // Use an explicit shebang and integer sleeps, and verify launch.
+            let script="#!/bin/sh\n/bin/sleep 1\nprintf '%s\\n' '{\"stats\":{\"bytes\":2,\"elapsedTime\":1.0}}' >&2\n/bin/sleep 1\nprintf '%s\\n' '{\"stats\":{\"bytes\":4,\"elapsedTime\":2.0}}' >&2\nprintf '%s\\n' '{\"level\":\"error\",\"msg\":\"permission denied /private/SENSITIVE-TEST-PATH\"}' >&2\nexit 7\n"
             try script.write(to:helper,atomically:true,encoding:.utf8)
             try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:helper.path)
             let e=try engine(l,.rclone(helper))
             _=try e.verifyArchive([l.pair])
+            // This local unit fixture exercises observability, not the
+            // runner's free-space policy; reserve a deterministic test budget.
+            // Real SMB capacity is exercised independently on the sparse volume.
+            let volume=try VolumeFingerprint.read(at:l.target)
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            try db.saveCapacities([DestinationCapacity(key:DestinationCapacity.key(for:volume),network:false,volume:"test-local",totalBytes:100_000_000,measuredFreeBytes:90_000_000,estimatedFreeBytes:90_000_000,measuredAt:Date())])
             let cycle=UUID()
             var progress:[LiteProgress]=[]
+            let started=ProcessInfo.processInfo.systemUptime
             XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true,onProgress:{progress.append($0)},cycle:cycle)){error in
-                XCTAssertTrue(error.localizedDescription.contains("permessi insufficienti"))
-                XCTAssertFalse(error.localizedDescription.contains("SENSITIVE-TEST-PATH"))
+                let message=error.localizedDescription
+                XCTAssertTrue(message.contains("permessi insufficienti"),"Actual sanitized error: "+message)
+                XCTAssertTrue(message.contains("7"),"Expected helper exit code 7: "+message)
+                XCTAssertFalse(message.contains("SENSITIVE-TEST-PATH"))
             }
+            XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime-started,1.8,"Helper must execute, not fail at preflight")
             let samples=progress.filter{$0.transferBytesPerSecond != nil}
-            XCTAssertFalse(samples.isEmpty)
+            XCTAssertFalse(samples.isEmpty,"No live transfer samples received")
             XCTAssertTrue(samples.allSatisfy{$0.transferBytesPerSecond==2 && $0.bytes==0 && $0.completed==0})
             XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("file.psd").path))
             let events=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.error)
             XCTAssertEqual(events.count,1)
-            XCTAssertTrue(events.first?.message.contains("permessi insufficienti")==true)
+            XCTAssertTrue(events.first?.message.contains("permessi insufficienti")==true,"Actual sanitized history: "+(events.first?.message ?? "missing"))
             XCTAssertFalse(events.first?.message.contains("SENSITIVE-TEST-PATH")==true)
         }
         print("LITE_RCLONE_OBSERVABILITY live_stats=true redacted_diagnostics=true no_false_confirmation=true")
