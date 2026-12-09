@@ -111,13 +111,28 @@ public final class MirrorEngine {
             }
         }
     }
+    /// One capacity measurement per distinct mounted destination. Called
+    /// only after successful destination inventories, never during sync.
+    private func refreshCapacities(_ pairs:[(MirrorPair,BoundPair)],_ cancelled:()->Bool)throws->[DestinationCapacity] {
+        var rows:[DestinationCapacity]=[],seen=Set<String>()
+        for (_,pair) in pairs {
+            let key=DestinationCapacity.key(for:pair.binding.target.volume)
+            guard seen.insert(key).inserted else{continue}
+            try check(pair,cancelled)
+            if let observation=try DestinationCapacity.measure(pair){rows.append(observation)}
+            try check(pair,cancelled)
+        }
+        try db.saveCapacities(rows)
+        return rows
+    }
     /// Full archive verification; no filesystem writes except the local DB.
     /// On any incomplete scan the previous snapshot stays intact.
     public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
         var result=MirrorResult()
         var sourceTotals=ArchiveTotals(),destinationTotals=ArchiveTotals()
-        for (config,pair) in try pairs(configuration) {
+        let bound=try pairs(configuration)
+        for (config,pair) in bound {
             let previous=try read(config,pair)
             let source=try scan(pair,.source,cancelled,onScan,onProgress)
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
@@ -139,6 +154,7 @@ public final class MirrorEngine {
             try db.log(config.id,"verifica","sorgente=\(source.count) destinazione=\(target.count)")
         }
         result.sourceTotals=sourceTotals;result.destinationTotals=destinationTotals
+        result.destinationCapacity=try refreshCapacities(bound,cancelled)
         return result
     }
 
@@ -183,7 +199,8 @@ public final class MirrorEngine {
         try acquire();defer{operation.unlock()}
         var totals=ArchiveTotals()
         var result=MirrorResult()
-        for (config,pair) in try pairs(configuration) {
+        let bound=try pairs(configuration)
+        for (config,pair) in bound {
             guard let saved=try read(config,pair) else{throw LiteError.blocked("Snapshot mancante: ripetere la scansione")}
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
             try validPaths(target)
@@ -198,6 +215,7 @@ public final class MirrorEngine {
             try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
         }
         result.destinationEntries=totals.files+totals.folders;result.destinationTotals=totals
+        result.destinationCapacity=try refreshCapacities(bound,cancelled)
         return result
     }
 
@@ -481,6 +499,7 @@ public final class MirrorEngine {
         if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
         var result=MirrorResult()
         var plans:[Plan]=[]
+        var capacities=try db.capacities()
         var activePath="",activeSource="",activeTarget=""
         do {
             for (config,pair) in try pairs(configuration) {
@@ -491,6 +510,22 @@ public final class MirrorEngine {
                     throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
                 }
                 plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress,cycle:cycle))
+            }
+            // Simulate the real execution order before any server mutation.
+            // No deletion credit: copies always precede mirror deletions.
+            // An unknown capacity must not silently disable the 15% guard.
+            var simulated=capacities
+            for plan in plans {
+                activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
+                let v=plan.pair.binding.target.volume,key=DestinationCapacity.key(for:v)
+                for _ in plan.directories {
+                    try DestinationCapacity.debit(&simulated,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.overhead)
+                }
+                for path in plan.copies {
+                    let incoming=plan.source[path]!.size,previous=plan.target[path]?.target.size ?? 0
+                    try DestinationCapacity.debit(&simulated,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.charge(size:incoming))
+                    try DestinationCapacity.releaseReplacement(&simulated,key:key,network:v.isNetworkVolume,incoming:incoming,previous:previous)
+                }
             }
         } catch {
             if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:activeSource,destinationRoot:activeTarget,message:error.localizedDescription))}
@@ -503,6 +538,13 @@ public final class MirrorEngine {
         // Persist intent for exactly one operation. Completion updates the
         // corresponding row and clears the intent in a single transaction.
         func begin(_ id:UUID)throws { try db.dirty(id,true) }
+        func reserve(_ plan:Plan,_ amount:Int64)throws {
+            let v=plan.pair.binding.target.volume
+            try DestinationCapacity.debit(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,amount:amount)
+            // Persist reservation atomically with dirty intent. A crash or
+            // uncertain transfer cannot restore capacity optimistically.
+            try db.beginCapacityMutation(plan.config.id,capacities:capacities)
+        }
         var phase="preparazione"
         let allowDeletes=mirrorEnabled && result.skippedUnstable==0
         let total=plans.reduce(0){$0+$1.directories.count+$1.copies.count+(allowDeletes ? $1.deletes.count:0)}
@@ -526,7 +568,7 @@ public final class MirrorEngine {
                     phase="creazione cartella"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Creazione cartelle",plan.pair.source.lastPathComponent+"/"+path)
-                    try check(plan.pair,cancelled);try begin(plan.config.id)
+                    try check(plan.pair,cancelled);try reserve(plan,DestinationCapacity.overhead)
                     let created=try createDirectory(path,plan:plan,cancelled:cancelled)
                     try db.complete(plan.config.id,path:path,entry:created,event:event(.new,plan,path,message:"Cartella creata"))
                     plan.target[path]=created
@@ -536,9 +578,12 @@ public final class MirrorEngine {
                     phase="trasferimento file"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
-                    try check(plan.pair,cancelled);try begin(plan.config.id)
+                    let incoming=plan.source[path]!.size,previous=plan.target[path]?.target.size ?? 0
+                    try check(plan.pair,cancelled);try reserve(plan,DestinationCapacity.charge(size:incoming))
                     let copied=try copy(path,plan:plan,cancelled:cancelled)
-                    try db.complete(plan.config.id,path:path,entry:copied,event:event(plan.target[path]==nil ? .new:.updated,plan,path,bytes:copied.target.size))
+                    let v=plan.pair.binding.target.volume
+                    try DestinationCapacity.releaseReplacement(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,incoming:incoming,previous:previous)
+                    try db.complete(plan.config.id,path:path,entry:copied,event:event(plan.target[path]==nil ? .new:.updated,plan,path,bytes:copied.target.size),capacities:capacities)
                     if plan.target[path]==nil { result.destinationEntries+=1;result.newFiles+=1 }
                     else {result.updatedFiles+=1}
                     plan.target[path]=copied
@@ -573,6 +618,7 @@ public final class MirrorEngine {
             for plan in plans { try? db.log(plan.config.id,"interruzione","Fase: "+phase+"; verificare eventuale snapshot non confermato") }
             throw LiteError.blocked(phase+": "+error.localizedDescription)
         }
+        result.destinationCapacity=capacities
         return result
     }
 }

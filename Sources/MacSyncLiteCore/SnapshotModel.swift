@@ -25,6 +25,7 @@ public struct MirrorResult: Sendable, Equatable {
     public var updatedFiles=0
     public var sourceTotals:ArchiveTotals?
     public var destinationTotals:ArchiveTotals?
+    public var destinationCapacity:[DestinationCapacity]?
     public var createdDirectories=0
     public var deleted=0
     public var renamed=0

@@ -25,6 +25,7 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_capacity(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS lite_event_cycle_kind ON lite_event(cycle,kind,id);
                 """)
@@ -144,6 +145,25 @@ final class SnapshotDatabase {
             }
         }
     }
+    func capacities()throws->[DestinationCapacity] {
+        try statement("SELECT payload FROM lite_capacity WHERE id=1"){s in
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return []}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return try JSONDecoder().decode([DestinationCapacity].self,from:blob(s,0))
+        }
+    }
+    func saveCapacities(_ values:[DestinationCapacity])throws {
+        try statement("INSERT OR REPLACE INTO lite_capacity(id,payload) VALUES(1,?)"){s in
+            try bind(JSONEncoder().encode(values),1,s);try done(s)
+        }
+    }
+    func beginCapacityMutation(_ id:UUID,capacities:[DestinationCapacity])throws {
+        try transaction {
+            try dirty(id,true)
+            try saveCapacities(capacities)
+        }
+    }
     func dirty(_ id:UUID,_ value:Bool)throws {
         try statement("UPDATE lite_pair SET dirty=? WHERE id=?"){s in
             guard sqlite3_bind_int(s,1,value ? 1:0)==SQLITE_OK else { throw failure() }
@@ -159,11 +179,12 @@ final class SnapshotDatabase {
     func remove(_ id:UUID,_ path:String)throws {
         try statement("DELETE FROM lite_entry WHERE pair=? AND path=?"){s in try bind(id.uuidString,1,s);try bind(path,2,s);try done(s)}
     }
-    func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil)throws {
+    func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
             if let entry { try put(id,path,entry) }
             else { try remove(id,path) }
             if let event {try appendEvent(event)}
+            if let capacities {try saveCapacities(capacities)}
             try dirty(id,false)
         }
     }

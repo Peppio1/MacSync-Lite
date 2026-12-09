@@ -365,7 +365,7 @@ private final class Cancellation: @unchecked Sendable {
                         if scheduledAudit {self.lastAudit=now;self.auditFailureDate=nil}
                         var summary=self.archive.pairs==cfg.pairs ? self.archive:LiteArchiveSummary(pairs:cfg.pairs)
                         if let totals=value.sourceTotals {summary.source=totals;summary.sourceDate=now}
-                        if let totals=value.destinationTotals {summary.destination=totals;summary.destinationDate=now}
+                        if let totals=value.destinationTotals {summary.destination=totals;summary.destinationDate=now;summary.destinationCapacity=value.destinationCapacity}
                         self.archive=summary
                         self.status=sourceOnly ? "Scansione sorgente completata.":kind+" completata. Snapshot aggiornato."
                         self.saveArchive()
@@ -411,6 +411,7 @@ private struct LiteArchiveSummary:Codable,Equatable {
     var destination:ArchiveTotals?
     var sourceDate:Date?
     var destinationDate:Date?
+    var destinationCapacity:[DestinationCapacity]?
 }
 private struct LiteConfirmation:Identifiable {
     let id=UUID()
@@ -782,6 +783,14 @@ private struct LiteFolderZone:View {
                 Divider().frame(height:12)
                 Label(totals.map{(Double($0.bytes)/1_000_000_000).formatted(.number.precision(.fractionLength(2)).locale(Locale(identifier:"it_IT")))+" GB"} ?? "— GB",systemImage:"externaldrive")
             }.font(.caption.weight(.medium)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+            if !source {
+                let rows=model.archive.destinationCapacity ?? []
+                let minimum=rows.map(\.measuredFreePercent).min()
+                Label(minimum.map{"Libero alla scansione (min.): "+$0.formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier:"it_IT")))+"% · riserva 15%"} ?? "Spazio alla scansione: non rilevato · riserva 15%",systemImage:"internaldrive")
+                    .font(.caption2).foregroundStyle(minimum.map{$0<15} == true ? MacSyncColors.orange(scheme):Color.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .help(rows.map{"\($0.volume): \($0.measuredFreeBytes.formatted()) / \($0.totalBytes.formatted()) byte liberi alla scansione"}.joined(separator:"\n"))
+            }
             Divider()
             Label((source ? "Ultima scansione sorgente: ":"Ultima scansione destinazione: ")+liteDate(date),systemImage:"calendar")
                 .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
