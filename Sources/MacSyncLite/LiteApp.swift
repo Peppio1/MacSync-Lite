@@ -72,7 +72,7 @@ private final class Cancellation: @unchecked Sendable {
         panel.canChooseFiles=false
         panel.allowsMultipleSelection=false
         panel.canCreateDirectories=false
-        guard panel.runModal()==.OK,let url=panel.url,
+        guard panel.runModal() == .OK,let url=panel.url,
               let i=settings.pairs.firstIndex(where:{$0.id==id}) else{return}
         // Changing a root creates a new mapping, never silently reuses its snapshot.
         let old=settings.pairs[i]
