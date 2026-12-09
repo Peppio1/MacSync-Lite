@@ -55,7 +55,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Build isolated universal app
-        run: bash Packaging/build-internal.sh dist
+        run: |
+          set -euo pipefail
+          swift Packaging/generate-lite-key.swift "$RUNNER_TEMP/lite-lab-key"
+          export MACSYNC_LITE_LAB_PUBLIC_KEY="$(cat "$RUNNER_TEMP/lite-lab-key/public-key.txt")"
+          bash Packaging/build-internal.sh dist
+          rm -rf "$RUNNER_TEMP/lite-lab-key"
+      - name: Verify Sparkle install and tamper rejection
+        run: bash Packaging/test-sparkle-signing.sh dist/MacSync-Lite-v0.1.0-universal.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macsync-lite-internal-0.1.0
@@ -64,5 +71,7 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS
             dist/rclone-provenance.txt
+            dist/production-trust.txt
+            dist/sparkle-public-key.txt
           if-no-files-found: error
           retention-days: 7

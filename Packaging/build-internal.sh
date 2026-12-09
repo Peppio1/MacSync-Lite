@@ -6,13 +6,46 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-swift build -c release --arch arm64 --arch x86_64 --product MacSyncLite --scratch-path "$scratch/build"
-bin="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path --scratch-path "$scratch/build")"
+if test -s Packaging/SparklePublicKey.txt; then
+  public="$(cat Packaging/SparklePublicKey.txt)"
+  production=true
+else
+  test -n "${MACSYNC_LITE_LAB_PUBLIC_KEY:-}" || { echo "Configure independent production public key or run isolated lab"; exit 1; }
+  public="$MACSYNC_LITE_LAB_PUBLIC_KEY"
+  production=false
+fi
+swift Packaging/verify-public-key.swift "$public"
+for arch in arm64 x86_64; do
+  cache="$(mktemp -d "$scratch/cache-$arch.XXXXXX")"
+  log="$scratch/build-$arch.log"
+  if ! swift build -c release --arch "$arch" --cache-path "$cache" --scratch-path "$scratch/build-$arch" --product MacSyncLite 2>&1 | tee "$log"; then
+    grep -F 'failed downloading' "$log" | grep -F 'Sparkle-for-Swift-Package-Manager.zip' | grep -Fq 'already exists in file system'
+    rm -rf "$scratch/build-$arch"
+    cache="$(mktemp -d "$scratch/retry-$arch.XXXXXX")"
+    swift build -c release --arch "$arch" --cache-path "$cache" --scratch-path "$scratch/build-$arch" --product MacSyncLite
+  fi
+  bin="$(swift build -c release --arch "$arch" --cache-path "$cache" --scratch-path "$scratch/build-$arch" --show-bin-path)"
+  install -m 755 "$bin/MacSyncLite" "$scratch/$arch.macho"
+  lipo "$scratch/$arch.macho" -verify_arch "$arch"
+done
 app="$out/MacSync-Lite.app"
 test ! -e "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
-cp "$bin/MacSyncLite" "$app/Contents/MacOS/MacSyncLite"
+lipo -create "$scratch/arm64.macho" "$scratch/x86_64.macho" -output "$app/Contents/MacOS/MacSyncLite"
+chmod 755 "$app/Contents/MacOS/MacSyncLite"
+framework="$(find "$scratch/build-arm64/artifacts" -type d -path '*/macos-*/Sparkle.framework' -print -quit)"
+test -d "$framework"
+mkdir -p "$app/Contents/Frameworks"
+ditto "$framework" "$app/Contents/Frameworks/Sparkle.framework"
+lipo "$app/Contents/Frameworks/Sparkle.framework/Sparkle" -verify_arch arm64 x86_64
+otool -L "$app/Contents/MacOS/MacSyncLite" | grep -q '@rpath/Sparkle.framework/Versions/B/Sparkle'
 cp Packaging/Info.plist "$app/Contents/Info.plist"
+info="$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add SUPublicEDKey string $public" "$info"
+/usr/libexec/PlistBuddy -c "Set MacSyncLiteProductionTrust $production" "$info"
+printf '%s\n' "$production" > "$out/production-trust.txt"
+printf '%s\n' "$public" > "$out/sparkle-public-key.txt"
+plutil -lint "$info"
 bash Packaging/prepare-rclone.sh "$scratch/rclone"
 cp "$scratch/rclone/rclone" "$app/Contents/Helpers/rclone"
 cp "$scratch/rclone/provenance.txt" "$out/rclone-provenance.txt"

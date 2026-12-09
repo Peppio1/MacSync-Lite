@@ -309,15 +309,16 @@ private struct Dashboard: View {
 @main @MainActor struct LiteApp:App {
     @StateObject private var model=Model()
     @StateObject private var updates=SoftwareUpdateController()
+    private var updatesConfigured:Bool { Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true }
     var body:some Scene {
         WindowGroup("MacSync-Lite"){
             VStack(spacing:0){
                 Dashboard(model:model)
                 HStack{
-                    Toggle("Controllo aggiornamenti automatico",isOn:Binding(get:{updates.automatic},set:{updates.setAutomatic($0)})).disabled(model.updateMode)
+                    Toggle("Controllo aggiornamenti automatico",isOn:Binding(get:{updates.automatic},set:{updates.setAutomatic($0)})).disabled(!updatesConfigured || model.updateMode)
                     Spacer()
                     Text(updates.status).font(.caption).lineLimit(2)
-                    Button("Verifica aggiornamenti"){updates.check()}.disabled(model.busy || model.updateMode || updates.checking)
+                    Button("Verifica aggiornamenti"){updates.check()}.disabled(!updatesConfigured || model.busy || model.updateMode || updates.checking)
                     if updates.available != nil {
                         Button("Aggiorna…"){updates.showAvailable()}.disabled(model.busy || model.updateMode)
                     }
@@ -327,12 +328,12 @@ private struct Dashboard: View {
                     model.prepareUpdate(release)
                     if model.updateMode {updates.stop()}
                 }
-                if Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true {updates.start()}
+                if updatesConfigured {updates.start()}
             }
         }
         .commands {
             CommandGroup(after:.appInfo){
-                Button("Verifica aggiornamenti…"){updates.check()}.disabled(model.busy || model.updateMode || updates.checking)
+                Button("Verifica aggiornamenti…"){updates.check()}.disabled(!updatesConfigured || model.busy || model.updateMode || updates.checking)
             }
         }
         MenuBarExtra("MacSync-Lite",systemImage:"arrow.triangle.2.circlepath"){
@@ -341,7 +342,7 @@ private struct Dashboard: View {
             Button("Sincronizza ora"){model.start(audit:false)}.disabled(model.busy || !model.ready)
             if model.busy {Button("Interrompi"){model.stop()}}
             Divider()
-            Button("Verifica aggiornamenti…"){updates.check()}.disabled(model.busy || model.updateMode || updates.checking)
+            Button("Verifica aggiornamenti…"){updates.check()}.disabled(!updatesConfigured || model.busy || model.updateMode || updates.checking)
             Button("Esci"){NSApplication.shared.terminate(nil)}.disabled(model.busy)
         }
     }
