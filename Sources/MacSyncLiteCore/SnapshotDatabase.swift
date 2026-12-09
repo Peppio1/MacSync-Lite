@@ -68,6 +68,17 @@ final class SnapshotDatabase {
             return try JSONDecoder().decode(PairBinding.self,from:blob(s,0))
         }
     }
+    func rebind(_ changes:[(UUID,PairBinding,PairBinding)])throws {
+        try transaction {
+            for (id,old,new) in changes {
+                guard try binding(id)==old else{throw LiteError.blocked("Snapshot modificato durante il rimontaggio")}
+                try statement("UPDATE lite_pair SET binding=? WHERE id=?"){s in
+                    try bind(JSONEncoder().encode(new),1,s);try bind(id.uuidString,2,s);try done(s)
+                    guard sqlite3_changes(db)==1 else{throw failure()}
+                }
+            }
+        }
+    }
     func appendEvent(_ event:LiteFileEvent)throws {
         try statement("INSERT INTO lite_event(cycle,kind,path,payload) VALUES(?,?,?,?)"){s in
             try bind(event.cycle.uuidString,1,s);try bind(event.kind.rawValue,2,s)

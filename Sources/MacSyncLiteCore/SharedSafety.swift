@@ -128,7 +128,7 @@ public struct DirectoryBinding: Codable, Equatable, Sendable {
 
     /// A directory observed after a Finder SMB remount. Never used as a
     /// substitute for the strict per-cycle volume and directory checks.
-    func isSameObjectAfterSMBRemount(as old: DirectoryBinding) -> Bool {
+    public func isSameObjectAfterSMBRemount(as old: DirectoryBinding) -> Bool {
         volume.fileSystem.lowercased() == "smbfs" &&
         old.volume.fileSystem.lowercased() == "smbfs" &&
         volume.isStrongIdentity && old.volume.isStrongIdentity &&

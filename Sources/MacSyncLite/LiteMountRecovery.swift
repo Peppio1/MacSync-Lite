@@ -8,6 +8,8 @@ enum LiteMountRecovery {
     struct Result:Sendable {
         var sources:[UUID:FolderHealth]=[:]
         var targets:[UUID:FolderHealth]=[:]
+        var alternate:[UUID:MirrorPair]=[:]
+        var alternateBindings:[String:DirectoryBinding]=[:]
     }
     private static func expectedBinding(_ pair:MirrorPair,_ expected:[String:DirectoryBinding],_ directory:URL)throws->DirectoryBinding?{
         if let saved=try LiteFileHistory.expectedDestination(stateDirectory:directory,pair:pair){return saved}
@@ -43,6 +45,24 @@ enum LiteMountRecovery {
                 let volume=binding.volume
                 if remount,volume.fileSystem=="smbfs",let source=volume.mountSource,
                    attempted.insert(source).inserted,!VolumeFingerprint.mountedVolumes().contains(volume){mount(volume)}
+                // The original MacSync accepted a unique, identity-proven
+                // alternate mount point. Do not select one by share name alone.
+                if remount,volume.fileSystem=="smbfs",let source=volume.mountSource,
+                   !VolumeFingerprint.mountedVolumes().contains(volume),
+                   let saved=try LiteFileHistory.expectedDestination(stateDirectory:directory,pair:pair),saved==binding {
+                    let matches=VolumeFingerprint.mountedVolumes().filter{$0.fileSystem=="smbfs" && $0.mountSource==source}
+                    let oldMount=volume.mountPath
+                    if matches.count==1,let match=matches.first,
+                       pair.destination==oldMount || pair.destination.hasPrefix(oldMount+"/") {
+                        let path=match.mountPath+pair.destination.dropFirst(oldMount.count)
+                        if let candidate=try? DirectoryBinding.read(URL(fileURLWithPath:path)),
+                           candidate.isSameObjectAfterSMBRemount(as:binding),
+                           FolderHealth.inspect(path:path,expected:match,destination:true) == .ready {
+                            result.alternate[pair.id]=MirrorPair(id:pair.id,source:pair.source,destination:path)
+                            result.alternateBindings[path]=candidate
+                        }
+                    }
+                }
                 let health=FolderHealth.inspect(path:pair.destination,expected:volume,destination:true)
                 if health == .ready {
                     let actual=try DirectoryBinding.read(URL(fileURLWithPath:pair.destination))

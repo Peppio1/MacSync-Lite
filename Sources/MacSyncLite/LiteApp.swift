@@ -55,8 +55,9 @@ private final class Cancellation: @unchecked Sendable {
     @Published var destinationHealth:[UUID:FolderHealth]=[:]
     @Published var connecting=false
     private var lastProbe:Date?
-    private var probeInFlight=false
+    @Published private(set) var probeInFlight=false
     private var quitPending=false
+    private var rebindInFlight=false
     private var startupHandled=false
     static weak var current:Model?
     private var auditFailureDate:Date?
@@ -249,7 +250,7 @@ private final class Cancellation: @unchecked Sendable {
         if !force,let lastProbe,now.timeIntervalSince(lastProbe)<30{return}
         lastProbe=now;probeInFlight=true
         let cfg=settings,directory=state
-        connecting=cfg.reconnectSMB==true
+        connecting=cfg.reconnectSMB==true && cfg.pairs.contains{destinationHealth[$0.id] != .ready && $0.destination.hasPrefix("/Volumes/")}
         DispatchQueue.global(qos:.utility).async {
             let outcome=LiteMountRecovery.inspect(pairs:cfg.pairs,expected:cfg.expectedDestinations ?? [:],directory:directory,remount:cfg.reconnectSMB==true)
             DispatchQueue.main.async {
@@ -257,6 +258,9 @@ private final class Cancellation: @unchecked Sendable {
                 guard self.settings.pairs==cfg.pairs else{self.lastProbe=nil;return}
                 let prior=self.destinationHealth
                 self.sourceHealth=outcome.sources;self.destinationHealth=outcome.targets
+                if !outcome.alternate.isEmpty,self.settings.reconnectSMB==true {
+                    self.recoverAlternateMount(outcome);return
+                }
                 for pair in cfg.pairs {
                     if let health=outcome.targets[pair.id],prior[pair.id] != health,
                        prior[pair.id] != nil || health != .ready {
@@ -264,6 +268,42 @@ private final class Cancellation: @unchecked Sendable {
                         self.storeRecord(LiteCycleRecord(kind:"Connessione",started:stamp,finished:stamp,level:health.isReady ? "Completato":"Avviso",message:URL(fileURLWithPath:pair.destination).lastPathComponent+" — "+health.description,counts:nil))
                     }
                 }
+            }
+        }
+    }
+    private func recoverAlternateMount(_ outcome:LiteMountRecovery.Result){
+        guard ready,!busy,!updateMode,!rebindInFlight else{return}
+        let previous=settings.pairs
+        let proposed=previous.map{outcome.alternate[$0.id] ?? $0}
+        settings.mirror=false
+        guard ready else{return} // Do not change bindings if revocation failed to persist.
+        busy=true;rebindInFlight=true;connecting=true
+        status="Verifica identità della condivisione rimontata…"
+        let directory=state
+        DispatchQueue.global(qos:.utility).async {
+            let result:Result<Void,Error>=Result{
+                let engine=try MirrorEngine(stateDirectory:directory)
+                try engine.rebindExistingSMB(previous,to:proposed)
+            }
+            DispatchQueue.main.async {
+                self.rebindInFlight=false;self.busy=false;self.connecting=false
+                let stamp=Date()
+                switch result{
+                case .success:
+                    var config=self.settings
+                    config.pairs=proposed
+                    var expected=config.expectedDestinations ?? [:]
+                    for (path,binding) in outcome.alternateBindings{expected[path]=binding}
+                    config.expectedDestinations=expected;config.mirror=false
+                    self.settings=config
+                    self.status="Condivisione verificata e ricollegata. Riattivare manualmente le cancellazioni speculari."
+                    self.storeRecord(LiteCycleRecord(kind:"Connessione",started:stamp,finished:stamp,level:"Completato",message:self.status,counts:nil))
+                case .failure(let error):
+                    self.status="Rimontaggio non confermato. Nessuna scrittura autorizzata: "+error.localizedDescription
+                    self.storeRecord(LiteCycleRecord(kind:"Connessione",started:stamp,finished:stamp,level:"Avviso",message:self.status,counts:nil))
+                }
+                if self.quitPending{self.quitPending=false;NSApp.reply(toApplicationShouldTerminate:true)}
+                else if case .success=result{self.refreshHealth(force:true)}
             }
         }
     }
@@ -288,6 +328,7 @@ private final class Cancellation: @unchecked Sendable {
     }
     func start(audit:Bool,sourceOnly:Bool=false,destinationOnly:Bool=false){
         let scheduledAudit=audit && !sourceOnly && !destinationOnly
+        if probeInFlight {status="Controllo connessioni in corso.";return}
         guard ready,!busy,!updateMode,!probeInFlight,!settings.pairs.isEmpty,settings.pairs.allSatisfy({!$0.source.isEmpty && (sourceOnly || !$0.destination.isEmpty)}) else{
             if !busy {status=sourceOnly ? "Configurare tutte le sorgenti.":"Configurare entrambe le cartelle di ogni coppia."};return
         }
@@ -301,7 +342,7 @@ private final class Cancellation: @unchecked Sendable {
             let outcome:Result<MirrorResult,Error>
             do {
                 if !sourceOnly {try LiteMountRecovery.requireExpectedDestinations(pairs:cfg.pairs,expected:cfg.expectedDestinations ?? [:],directory:directory)}
-                let engine=try MirrorEngine(stateDirectory:directory)
+                let engine=try MirrorEngine(stateDirectory:directory,expectedDestinations:cfg.expectedDestinations ?? [:])
                 let observe:(LiteProgress)->Void={event in
                     DispatchQueue.main.async {
                         guard self.cancel === flag,self.busy else{return}
@@ -361,7 +402,7 @@ private final class Cancellation: @unchecked Sendable {
             }
         }
     }
-    func stop(){cancel?.cancel();status="Interruzione richiesta; attesa operazione filesystem…"}
+    func stop(){if rebindInFlight{return};cancel?.cancel();status="Interruzione richiesta; attesa operazione filesystem…"}
 }
 
 private struct LiteArchiveSummary:Codable,Equatable {
@@ -525,7 +566,7 @@ private struct LiteFolderZone:View {
     @State private var confirmation:LiteConfirmation?
     @Environment(\.colorScheme) private var scheme
     private var version:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.1.0"}
-    private var locked:Bool{model.busy || !model.ready || model.updateMode || model.connecting}
+    private var locked:Bool{model.busy || !model.ready || model.updateMode || model.probeInFlight}
     init(model:Model,updates:SoftwareUpdateController,login:LaunchAtLoginController,updatesConfigured:Bool,initialPage:LitePage = .overview){
         self.model=model;self.updates=updates;self.login=login;self.updatesConfigured=updatesConfigured;_page=State(initialValue:initialPage)
     }

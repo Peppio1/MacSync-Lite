@@ -10,14 +10,15 @@ public final class MirrorEngine {
     private let lock:ExclusiveArchiveLock
     private let transfer:StageTransferEngine
     private let age:TimeInterval
+    private let expectedDestinations:[String:DirectoryBinding]
     private let operation=NSLock()
-    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2) throws {
+    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:]) throws {
         state=stateDirectory.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         guard try !VolumeFingerprint.read(at:state).isNetworkVolume else { throw LiteError.blocked("Il database deve risiedere su disco locale") }
         lock=try ExclusiveArchiveLock(url:state.appendingPathComponent("lite.lock"))
         db=try SnapshotDatabase(state.appendingPathComponent("snapshot.sqlite3"))
-        self.transfer=transfer;age=max(0,minimumStableAge)
+        self.transfer=transfer;age=max(0,minimumStableAge);self.expectedDestinations=expectedDestinations
     }
     private func acquire() throws {
         guard operation.try() else { throw LiteError.blocked("Operazione già in corso") }
@@ -35,7 +36,8 @@ public final class MirrorEngine {
         }
         let result=try configuration.map{($0,try BoundPair($0))}
         var seen:[(URL,DirectoryBinding)]=[]
-        for (_,pair) in result {
+        for (config,pair) in result {
+            if let expected=expectedDestinations[config.destination],expected != pair.binding.target {throw MountedCopyError.volumeChanged}
             for (url,binding) in [(pair.source,pair.binding.source),(pair.target,pair.binding.target)] {
                 guard !overlaps(url.path,state.path) else { throw LiteError.blocked("Cartella dati dell'app inclusa nell'archivio") }
                 for (other,identity) in seen {
@@ -53,6 +55,35 @@ public final class MirrorEngine {
             }
         }
         return result
+    }
+    /// Adopt a unique alternate Finder mount only after proving the very same
+    /// directory identity. Updates only snapshot bindings, not inventory rows.
+    /// Caller must revoke mirror authorization before invoking this method.
+    public func rebindExistingSMB(_ previous:[MirrorPair],to proposed:[MirrorPair])throws {
+        try acquire();defer{operation.unlock()}
+        guard previous.count==proposed.count,Set(previous.map(\.id)).count==previous.count,
+            Set(previous.map(\.id))==Set(proposed.map(\.id)) else{throw MountedCopyError.invalidMapping}
+        let oldByID=Dictionary(uniqueKeysWithValues:previous.map{($0.id,$0)})
+        var changes:[(UUID,PairBinding,PairBinding)]=[]
+        for (config,pair) in try pairs(proposed) {
+            guard let old=oldByID[config.id],old.source==config.source else{throw MountedCopyError.invalidMapping}
+            guard old.destination != config.destination else{_=try read(config,pair);continue}
+            guard let saved=try db.binding(config.id),
+                  saved.sourcePath==old.source,saved.targetPath==old.destination,
+                  saved.source==pair.binding.source,
+                  pair.binding.target.isSameObjectAfterSMBRemount(as:saved.target),
+                  let source=saved.target.volume.mountSource else{throw MountedCopyError.volumeChanged}
+            let mounts=VolumeFingerprint.mountedVolumes().filter{$0.fileSystem=="smbfs" && $0.mountSource==source}
+            guard mounts.count==1,mounts.first==pair.binding.target.volume else{throw MountedCopyError.volumeChanged}
+            let oldMount=saved.target.volume.mountPath
+            let newMount=pair.binding.target.volume.mountPath
+            guard old.destination==oldMount || old.destination.hasPrefix(oldMount+"/"),
+                  newMount+old.destination.dropFirst(oldMount.count)==config.destination else{throw MountedCopyError.volumeChanged}
+            try check(pair,{false})
+            changes.append((config.id,saved,pair.binding))
+        }
+        guard !changes.isEmpty else{return}
+        try db.rebind(changes)
     }
     private func read(_ config:MirrorPair,_ pair:BoundPair)throws->SavedPair? {
         let saved=try db.read(config.id)
