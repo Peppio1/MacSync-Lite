@@ -230,6 +230,7 @@ final class SnapshotMirrorTests:XCTestCase {
         let root=URL(fileURLWithPath:mount,isDirectory:true)
         XCTAssertEqual(try VolumeFingerprint.read(at:root).fileSystem.lowercased(),"smbfs")
         try lab(root){try persistentScenario($0,transfer:.rclone(URL(fileURLWithPath:executable)))}
+        print("LITE_SMB_TRANSFER engine=rclone-direct snapshot_commit=per_operation")
         print("LITE_SMB_REAL passed=true")
     }
 }

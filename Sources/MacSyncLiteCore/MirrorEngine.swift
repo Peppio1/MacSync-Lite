@@ -196,6 +196,15 @@ public final class MirrorEngine {
         result.sourceEntries+=source.count;result.destinationEntries+=target.count
         return Plan(config:config,pair:pair,source:source,target:target,directories:dirs.sorted(by:shallow),copies:copies.sorted(),deletes:deletes.sorted{shallow($1,$0)})
     }
+    // MacSync-Public v0.19.9 uses Rclone copyto with its native temporary
+    // publication on SMB, where renameatx_np and hard links may be unsupported.
+    private func smbTransfer(_ pair:BoundPair)->StageTransferEngine? {
+        guard pair.binding.target.volume.fileSystem.lowercased()=="smbfs" else { return nil }
+        switch transfer {
+        case .rclone(let executable), .rcloneDirect(let executable): return .rcloneDirect(executable)
+        case .native: return nil
+        }
+    }
     private func expectedTarget(_ old:SnapshotEntry?,actual:FileStamp?)throws {
         guard old?.target==actual else { throw MountedCopyError.destinationChanging }
     }
@@ -207,8 +216,12 @@ public final class MirrorEngine {
               let sourceParent=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
               let current=try sourceParent.item(),let expected=plan.source[path],
               current.sameObject(expected),current.kind == .directory else { throw MountedCopyError.destinationConflict }
-        let rc=try parent.withFD{fd in parent.name.withCString{mkdirat(fd,$0,0o777)}}
-        guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        if let direct=smbTransfer(p) {
+            try direct.pathOperation("mkdir",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() })
+        } else {
+            let rc=try parent.withFD{fd in parent.name.withCString{mkdirat(fd,$0,0o777)}}
+            guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        }
         try check(p,cancelled)
         guard let actual=try parent.item(),actual.kind == .directory else { throw MountedCopyError.destinationChanging }
         return SnapshotEntry(target:actual,sourceProof:nil)
@@ -235,6 +248,24 @@ public final class MirrorEngine {
               try source.item()==expected else { throw MountedCopyError.sourceChanging }
         try expectedTarget(plan.target[path],actual:target.item())
         let sourceURL=source.url.appendingPathComponent(source.name)
+        if let direct=smbTransfer(p) {
+            // The caller has persisted the single-operation dirty intent.
+            // Revalidate the exact source, target and bound ancestors before
+            // invoking Rclone. No recursive command, no --inplace.
+            let destination=target.url.appendingPathComponent(target.name)
+            try check(p,cancelled)
+            guard try source.item()==expected else { throw MountedCopyError.sourceChanging }
+            try expectedTarget(plan.target[path],actual:target.item())
+            try direct.copyDirect(source:sourceURL,destination:destination,newFile:plan.target[path]==nil,shouldContinue:{ !cancelled() },progress:{_,_ in})
+            try check(p,cancelled)
+            guard let sourceAfter=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
+                  let targetAfter=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
+                  try sourceAfter.item()==expected,
+                  let actual=try targetAfter.item(),
+                  actual.kind == .file,actual.size==expected.size,
+                  abs(actual.modified-expected.modified)<=2 else { throw MountedCopyError.destinationChanging }
+            return SnapshotEntry(target:actual,sourceProof:expected)
+        }
         let scratch=try staging(p)
         let scratchStamp=try FileStamp(rawStat(scratch))
         let temporary=UUID().uuidString+".partial"
@@ -316,10 +347,15 @@ public final class MirrorEngine {
             throw MountedCopyError.sourceChanging
         }
         try check(p,cancelled)
-        try parent.withFD{fd in
-            guard try parent.checkedLeaf(fd)==actual else { throw MountedCopyError.destinationChanging }
-            guard parent.name.withCString({unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)})==0 else {
-                throw MountedCopyError.copyFailed(Int(errno))
+        if let direct=smbTransfer(p) {
+            guard try parent.item()==actual else { throw MountedCopyError.destinationChanging }
+            try direct.pathOperation(actual.kind == .directory ? "rmdir":"deletefile",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() })
+        } else {
+            try parent.withFD{fd in
+                guard try parent.checkedLeaf(fd)==actual else { throw MountedCopyError.destinationChanging }
+                guard parent.name.withCString({unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)})==0 else {
+                    throw MountedCopyError.copyFailed(Int(errno))
+                }
             }
         }
         try check(p,cancelled)
@@ -337,6 +373,7 @@ public final class MirrorEngine {
         // Persist intent for exactly one operation. Completion updates the
         // corresponding row and clears the intent in a single transaction.
         func begin(_ id:UUID)throws { try db.dirty(id,true) }
+        var phase="preparazione"
         do {
             // Across ALL mappings, publish new copies before any delete.
             // A move between source folders never deletes the old mirror
@@ -344,6 +381,7 @@ public final class MirrorEngine {
             for index in plans.indices {
                 var plan=plans[index]
                 for path in plan.directories {
+                    phase="creazione cartella"
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let created=try createDirectory(path,plan:plan,cancelled:cancelled)
                     try db.complete(plan.config.id,path:path,entry:created)
@@ -351,6 +389,7 @@ public final class MirrorEngine {
                     result.createdDirectories+=1;result.destinationEntries+=1
                 }
                 for path in plan.copies {
+                    phase="trasferimento file"
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let copied=try copy(path,plan:plan,cancelled:cancelled)
                     try db.complete(plan.config.id,path:path,entry:copied)
@@ -363,12 +402,14 @@ public final class MirrorEngine {
             if mirrorEnabled && result.skippedUnstable==0 {
                 for plan in plans {
                     for path in plan.deletes {
+                        phase="cancellazione"
                         try check(plan.pair,cancelled);try begin(plan.config.id)
                         try delete(path,plan:plan,cancelled:cancelled)
                         try db.complete(plan.config.id,path:path,entry:nil);result.deleted+=1;result.destinationEntries-=1
                     }
                 }
             }
+            phase="verifica finale"
             for plan in plans { try check(plan.pair,cancelled) }
             for plan in plans {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
@@ -376,8 +417,8 @@ public final class MirrorEngine {
         } catch {
             // Already committed rows remain recorded. Only an operation
             // whose completion was not committed leaves its pair dirty.
-            for plan in plans { try? db.log(plan.config.id,"interruzione","Verificare eventuale snapshot non confermato") }
-            throw error
+            for plan in plans { try? db.log(plan.config.id,"interruzione","Fase: "+phase+"; verificare eventuale snapshot non confermato") }
+            throw LiteError.blocked(phase+": "+error.localizedDescription)
         }
         return result
     }
