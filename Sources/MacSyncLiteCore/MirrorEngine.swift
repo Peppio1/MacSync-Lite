@@ -334,7 +334,7 @@ public final class MirrorEngine {
     private func expectedTarget(_ old:SnapshotEntry?,actual:FileStamp?)throws {
         guard old?.target==actual else { throw MountedCopyError.destinationChanging }
     }
-    private func createDirectory(_ path:String,plan:Plan,cancelled:()->Bool)throws->SnapshotEntry {
+    private func createDirectory(_ path:String,plan:Plan,cancelled:()->Bool,diagnostic:(SyncLogLevel,String)->Void)throws->SnapshotEntry {
         let p=plan.pair
         try check(p,cancelled)
         guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
@@ -343,7 +343,7 @@ public final class MirrorEngine {
               let current=try sourceParent.item(),let expected=plan.source[path],
               current.sameObject(expected),current.kind == .directory else { throw MountedCopyError.destinationConflict }
         if let direct=smbTransfer(p) {
-            try direct.pathOperation("mkdir",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() })
+            try direct.pathOperation("mkdir",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() },diagnostic:diagnostic)
         } else {
             let rc=try parent.withFD{fd in parent.name.withCString{mkdirat(fd,$0,0o777)}}
             guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
@@ -367,7 +367,7 @@ public final class MirrorEngine {
         guard try rawStat(url).st_dev==pair.targetDevice else { throw MountedCopyError.volumeChanged }
         return url
     }
-    private func copy(_ path:String,plan:Plan,cancelled:()->Bool)throws->SnapshotEntry {
+    private func copy(_ path:String,plan:Plan,cancelled:()->Bool,diagnostic:(SyncLogLevel,String)->Void,progress:(Int64,Double)->Void)throws->SnapshotEntry {
         let p=plan.pair
         try check(p,cancelled)
         guard let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
@@ -384,7 +384,7 @@ public final class MirrorEngine {
             try check(p,cancelled)
             guard try source.item()==expected else { throw MountedCopyError.sourceChanging }
             try expectedTarget(plan.target[path],actual:target.item())
-            try direct.copyDirect(source:sourceURL,destination:destination,newFile:plan.target[path]==nil,shouldContinue:{ !cancelled() },progress:{_,_ in})
+            try direct.copyDirect(source:sourceURL,destination:destination,newFile:plan.target[path]==nil,shouldContinue:{ !cancelled() },diagnostic:diagnostic,progress:progress)
             try check(p,cancelled)
             guard let sourceAfter=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
                   let targetAfter=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
@@ -414,7 +414,7 @@ public final class MirrorEngine {
                 }
             }
         }
-        try transfer.copy(source:sourceURL,staging:staged,shouldContinue:{ !cancelled() },progress:{_,_ in})
+        try transfer.copy(source:sourceURL,staging:staged,shouldContinue:{ !cancelled() },diagnostic:diagnostic,progress:progress)
         try check(p,cancelled)
         guard let transferred=try stagingParent.item(),transferred.kind == .file else { throw MountedCopyError.stagingIncomplete }
         verifiedTemporary=transferred
@@ -457,7 +457,7 @@ public final class MirrorEngine {
               try source.item()==expected else { throw MountedCopyError.destinationChanging }
         return SnapshotEntry(target:actual,sourceProof:expected)
     }
-    private func delete(_ path:String,plan:Plan,cancelled:()->Bool)throws {
+    private func delete(_ path:String,plan:Plan,cancelled:()->Bool,diagnostic:(SyncLogLevel,String)->Void)throws {
         let p=plan.pair
         try check(p,cancelled)
         if let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),try source.item() != nil {
@@ -480,7 +480,7 @@ public final class MirrorEngine {
         try check(p,cancelled)
         if let direct=smbTransfer(p) {
             guard try parent.item()==actual else { throw MountedCopyError.destinationChanging }
-            try direct.pathOperation(actual.kind == .directory ? "rmdir":"deletefile",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() })
+            try direct.pathOperation(actual.kind == .directory ? "rmdir":"deletefile",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() },diagnostic:diagnostic)
         } else {
             try parent.withFD{fd in
                 guard try parent.checkedLeaf(fd)==actual else { throw MountedCopyError.destinationChanging }
@@ -558,11 +558,18 @@ public final class MirrorEngine {
         let started=ProcessInfo.processInfo.systemUptime
         var completed=0,bytes:Int64=0
         var lastReport:Double=0
-        func report(_ label:String,_ path:String,force:Bool=false){
+        var diagnostics:[String]=[]
+        func observeDiagnostic(_ level:SyncLogLevel,_ message:String){
+            // Fixed, redacted classifications only; no raw Rclone stderr.
+            guard level == .warning || level == .error else{return}
+            if diagnostics.count<12 && !diagnostics.contains(message){diagnostics.append(message)}
+        }
+        func details(_ prefix:String="")->String{([prefix]+diagnostics).filter{!$0.isEmpty}.joined(separator:" · ")}
+        func report(_ label:String,_ path:String,force:Bool=false,rate:Double?=nil){
             let now=ProcessInfo.processInfo.systemUptime
             guard force || now-lastReport>=0.5 else{return}
             lastReport=now
-            onProgress(LiteProgress(phase:label,path:path,completed:completed,total:total,bytes:bytes,seconds:now-started))
+            onProgress(LiteProgress(phase:label,path:path,completed:completed,total:total,bytes:bytes,seconds:now-started,transferBytesPerSecond:rate))
         }
         report("Preparazione trasferimenti","",force:true)
         do {
@@ -572,45 +579,56 @@ public final class MirrorEngine {
             for index in plans.indices {
                 var plan=plans[index]
                 for path in plan.directories {
+                    diagnostics.removeAll(keepingCapacity:true)
                     phase="creazione cartella"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Creazione cartelle",plan.pair.source.lastPathComponent+"/"+path)
                     try check(plan.pair,cancelled);try reserve(plan,DestinationCapacity.overhead)
-                    let created=try createDirectory(path,plan:plan,cancelled:cancelled)
-                    try db.complete(plan.config.id,path:path,entry:created,event:event(.new,plan,path,message:"Cartella creata"))
+                    let created=try createDirectory(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic)
+                    try db.complete(plan.config.id,path:path,entry:created,event:event(.new,plan,path,message:details("Cartella creata")))
                     plan.target[path]=created
                     result.createdDirectories+=1;result.destinationEntries+=1;completed+=1
                 }
                 for path in plan.copies {
+                    diagnostics.removeAll(keepingCapacity:true)
                     phase="trasferimento file"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
                     let incoming=plan.source[path]!.size,previous=plan.target[path]?.target.size ?? 0
                     try check(plan.pair,cancelled);try reserve(plan,DestinationCapacity.charge(size:incoming))
-                    let copied=try copy(path,plan:plan,cancelled:cancelled)
+                    let displayPath=plan.pair.source.lastPathComponent+"/"+path
+                    var lastSampleBytes:Int64=0,lastSampleSeconds:Double=0
+                    let copied=try copy(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic,progress:{ sampleBytes,sampleSeconds in
+                        guard sampleSeconds>lastSampleSeconds,sampleBytes>=lastSampleBytes else{return}
+                        let rate=Double(sampleBytes-lastSampleBytes)/(sampleSeconds-lastSampleSeconds)
+                        lastSampleBytes=sampleBytes;lastSampleSeconds=sampleSeconds
+                        if rate.isFinite && rate>=0 {report("Trasferimento file",displayPath,rate:rate)}
+                    })
                     let v=plan.pair.binding.target.volume
                     try DestinationCapacity.releaseReplacement(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,incoming:incoming,previous:previous)
-                    try db.complete(plan.config.id,path:path,entry:copied,event:event(plan.target[path]==nil ? .new:.updated,plan,path,bytes:copied.target.size),capacities:capacities)
+                    try db.complete(plan.config.id,path:path,entry:copied,event:event(plan.target[path]==nil ? .new:.updated,plan,path,bytes:copied.target.size,message:details()),capacities:capacities)
                     if plan.target[path]==nil { result.destinationEntries+=1;result.newFiles+=1 }
                     else {result.updatedFiles+=1}
                     plan.target[path]=copied
                     result.copied+=1;completed+=1;bytes+=max(0,copied.target.size)
-                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
+                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path,force:true)
                 }
                 plans[index]=plan
             }
             if mirrorEnabled && result.skippedUnstable==0 {
                 for plan in plans {
                     for path in plan.deletes {
+                        diagnostics.removeAll(keepingCapacity:true)
                         phase="cancellazione"
                         activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                         report("Cancellazioni",plan.pair.target.lastPathComponent+"/"+path)
                         try check(plan.pair,cancelled);try begin(plan.config.id)
-                        try delete(path,plan:plan,cancelled:cancelled)
-                        try db.complete(plan.config.id,path:path,entry:nil,event:event(.deleted,plan,path,message:plan.target[path]?.target.kind == .directory ? "Cartella eliminata":"File eliminato"));result.deleted+=1;result.destinationEntries-=1;completed+=1
+                        try delete(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic)
+                        try db.complete(plan.config.id,path:path,entry:nil,event:event(.deleted,plan,path,message:details(plan.target[path]?.target.kind == .directory ? "Cartella eliminata":"File eliminato")));result.deleted+=1;result.destinationEntries-=1;completed+=1
                     }
                 }
             }
+            diagnostics.removeAll(keepingCapacity:true)
             phase="verifica finale"
             activePath="";activeSource="";activeTarget=""
             report("Controlli finali","",force:true)
@@ -619,11 +637,11 @@ public final class MirrorEngine {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
             }
         } catch {
-            if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:activePath,sourceRoot:activeSource,destinationRoot:activeTarget,message:phase+": "+error.localizedDescription))}
+            if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:activePath,sourceRoot:activeSource,destinationRoot:activeTarget,message:details(phase+": "+error.localizedDescription)))}
             // Already committed rows remain recorded. Only an operation
             // whose completion was not committed leaves its pair dirty.
             for plan in plans { try? db.log(plan.config.id,"interruzione","Fase: "+phase+"; verificare eventuale snapshot non confermato") }
-            throw LiteError.blocked(phase+": "+error.localizedDescription)
+            throw LiteError.blocked(details(phase+": "+error.localizedDescription))
         }
         result.destinationCapacity=capacities
         return result

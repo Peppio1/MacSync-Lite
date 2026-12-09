@@ -32,6 +32,7 @@ public enum StageTransferEngine {
     }
 
     func copy(source: URL, staging: URL, shouldContinue: () -> Bool,
+              diagnostic: (SyncLogLevel,String) -> Void = { _,_ in },
               progress: (Int64, Double) -> Void) throws {
         guard shouldContinue() else { throw SeedVerificationError.cancelled }
         switch self {
@@ -54,7 +55,7 @@ public enum StageTransferEngine {
             guard lstat(staging.path, &targetStat) != 0, errno == ENOENT else {
                 throw MountedCopyError.unsafeFile
             }
-            try Self.run(executable:executable,arguments:Self.arguments(source:source,staging:staging),shouldContinue:shouldContinue,progress:progress)
+            try Self.run(executable:executable,arguments:Self.arguments(source:source,staging:staging),shouldContinue:shouldContinue,diagnostic:diagnostic,progress:progress)
         }
     }
 

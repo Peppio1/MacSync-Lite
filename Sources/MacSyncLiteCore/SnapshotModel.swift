@@ -54,8 +54,10 @@ public struct LiteProgress:Sendable,Equatable {
     public let bytes:Int64
     public let seconds:Double
     public let scanning:Bool
-    public init(phase:String,path:String="",completed:Int=0,total:Int?=nil,bytes:Int64=0,seconds:Double=0,scanning:Bool=false){
-        self.phase=phase;self.path=path;self.completed=completed;self.total=total;self.bytes=bytes;self.seconds=seconds;self.scanning=scanning
+    /// Rclone bytes per second observed during the current file, not confirmed archive bytes.
+    public let transferBytesPerSecond:Double?
+    public init(phase:String,path:String="",completed:Int=0,total:Int?=nil,bytes:Int64=0,seconds:Double=0,scanning:Bool=false,transferBytesPerSecond:Double?=nil){
+        self.phase=phase;self.path=path;self.completed=completed;self.total=total;self.bytes=bytes;self.seconds=seconds;self.scanning=scanning;self.transferBytesPerSecond=transferBytesPerSecond
     }
 }
 struct FileStamp: Codable, Equatable, Sendable {
