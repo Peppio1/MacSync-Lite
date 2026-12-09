@@ -357,8 +357,9 @@ private struct LiteFolderZone:View {
         .onDrop(of:[UTType.fileURL],isTargeted:$targeted){providers in
             guard providers.count==1,let provider=providers.first else{return false}
             _=provider.loadObject(ofClass:NSURL.self){url,_ in
-                guard let url else{return}
-                DispatchQueue.main.async{drop(url as URL)}
+                guard let url=url as? NSURL else{return}
+                let fileURL=url as URL
+                DispatchQueue.main.async{drop(fileURL)}
             }
             return true
         }
