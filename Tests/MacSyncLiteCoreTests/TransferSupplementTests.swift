@@ -170,4 +170,38 @@ final class TransferSupplementTests:XCTestCase {
         }
         print("LITE_SUPPLEMENT_DELETE nonrecursive=true immutable=true")
     }
+
+    func testActualSMBNoTechnicalStagingOrNativeFallback()throws{
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let fm=FileManager.default
+            let tech=l.target.appendingPathComponent(".macsync-lite-staging")
+            let oldTech=l.target.appendingPathComponent(".macsync-staging/old.partial")
+            try fm.createDirectory(at:oldTech.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data([7,8,9]).write(to:oldTech)
+            try write(Data([1,2,3]),"nested/file.psd",under:l.source)
+            do{
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+                XCTAssertThrowsError(try sync(e,[l.pair]))
+                XCTAssertFalse(fm.fileExists(atPath:tech.path))
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("nested").path))
+            }
+            do{
+                let e=try engine(l,.rclone(helper))
+                XCTAssertEqual(try sync(e,[l.pair]).copied,1)
+                XCTAssertFalse(fm.fileExists(atPath:tech.path))
+                XCTAssertEqual(try Data(contentsOf:oldTech),Data([7,8,9]))
+            }
+            try write(Data([4,5,6,7]),"nested/file.psd",under:l.source)
+            do{
+                let e=try engine(l,.rclone(l.base.appendingPathComponent("missing-rclone")))
+                XCTAssertThrowsError(try sync(e,[l.pair]))
+                XCTAssertFalse(fm.fileExists(atPath:tech.path))
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent("nested/file.psd")),Data([1,2,3]))
+                XCTAssertEqual(try Data(contentsOf:oldTech),Data([7,8,9]))
+            }
+        }
+        print("LITE_SMB_STAGING_POLICY native_blocked=true missing_rclone_no_fallback=true technical_folders_preserved=true")
+    }
 }

@@ -335,6 +335,8 @@ public final class MirrorEngine {
         return SnapshotEntry(target:actual,sourceProof:nil)
     }
     private func staging(_ pair:BoundPair)throws->URL {
+        // Never create a technical staging directory on a network volume.
+        guard !pair.binding.target.volume.isNetworkVolume else { throw MountedCopyError.rcloneUnavailable }
         let root=pair.target
         let access=SafeParent(url:root,name:LiteScanner.staging,device:pair.targetDevice,stamp:try FileStamp(rawStat(root)))
         if let existing=try access.item() {
@@ -380,11 +382,25 @@ public final class MirrorEngine {
         let staged=scratch.appendingPathComponent(temporary)
         let stagingParent=SafeParent(url:scratch,name:temporary,device:p.targetDevice,stamp:scratchStamp)
         guard try stagingParent.item()==nil else { throw MountedCopyError.destinationConflict }
-        // Keep uncertain scratch files isolated after interruption. Never
-        // remove an unverified temporary or publish over an unknown target.
+        // Clean up only this cycle's verified local temporary after failure.
+        // Do not enumerate staging, remove unverified files, or touch SMB.
+        var verifiedTemporary:FileStamp?
+        var published=false
+        defer {
+            if !published,let verified=verifiedTemporary {
+                if (try? check(p,{false})) != nil {
+                    try? stagingParent.withFD { fd in
+                        guard try stagingParent.checkedLeaf(fd)==verified else{return}
+                        _=temporary.withCString{unlinkat(fd,$0,0)}
+                    }
+                }
+            }
+        }
         try transfer.copy(source:sourceURL,staging:staged,shouldContinue:{ !cancelled() },progress:{_,_ in})
         try check(p,cancelled)
-        guard let transferred=try stagingParent.item(),transferred.kind == .file,transferred.size==expected.size else { throw MountedCopyError.stagingIncomplete }
+        guard let transferred=try stagingParent.item(),transferred.kind == .file else { throw MountedCopyError.stagingIncomplete }
+        verifiedTemporary=transferred
+        guard transferred.size==expected.size else {throw MountedCopyError.stagingIncomplete}
         // Set mtime only on the opened, identity-checked temporary.
         if abs(transferred.modified-expected.modified)>2 {
             try stagingParent.withFD { directory in
@@ -401,8 +417,9 @@ public final class MirrorEngine {
             }
         }
         try check(p,cancelled)
-        guard try source.item()==expected,let ready=try stagingParent.item(),
-              ready.kind == .file,ready.sameObject(transferred),ready.size==expected.size,
+        guard let ready=try stagingParent.item(),ready.kind == .file,ready.sameObject(transferred) else {throw MountedCopyError.stagingIncomplete}
+        verifiedTemporary=ready
+        guard try source.item()==expected,ready.size==expected.size,
               abs(ready.modified-expected.modified)<=2 else { throw MountedCopyError.stagingIncomplete }
         try expectedTarget(plan.target[path],actual:target.item())
         try stagingParent.withFD{from in try target.withFD{to in
@@ -412,22 +429,10 @@ public final class MirrorEngine {
                 if plan.target[path]==nil { return renameatx_np(from,a,to,b,UInt32(RENAME_EXCL)) }
                 return renameat(from,a,to,b)
             }}
-            if rc==0 { return }
-            let code=errno
-            // Same exclusive fallback used in the original MacSync.
-            // Never replace an unexpected file after an unsupported rename.
-            guard plan.target[path]==nil,code==ENOTSUP,p.binding.target.volume.fileSystem.lowercased()=="smbfs",
-                  try stagingParent.checkedLeaf(from)==ready,
-                  try target.checkedLeaf(to)==nil else { throw MountedCopyError.copyFailed(Int(code)) }
-            let linked=temporary.withCString{a in target.name.withCString{b in linkat(from,a,to,b,0)}}
-            guard linked==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
-            guard let linkedStage=try stagingParent.checkedLeaf(from),
-                  let linkedTarget=try target.checkedLeaf(to),
-                  linkedStage.sameObject(ready),linkedStage==linkedTarget,
-                  linkedStage.metadataMatches(ready) else { throw MountedCopyError.destinationChanging }
-            guard !cancelled() else { throw SeedVerificationError.cancelled }
-            guard temporary.withCString({unlinkat(from,$0,0)})==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+            // Staged publication is local-only; never fall back to a hard link on SMB.
+            guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
         }}
+        published=true
         try check(p,cancelled)
         guard let actual=try target.item(),actual.kind == .file,actual.size==expected.size,
               actual.sameObject(ready),abs(actual.modified-expected.modified)<=2,
@@ -480,6 +485,11 @@ public final class MirrorEngine {
         do {
             for (config,pair) in try pairs(configuration) {
                 activeSource=pair.source.path;activeTarget=pair.target.path
+                // SMB requires direct Rclone for every mutation. No native fallback,
+                // even if an internal diagnostic override is enabled.
+                if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
+                    throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
+                }
                 plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress,cycle:cycle))
             }
         } catch {
