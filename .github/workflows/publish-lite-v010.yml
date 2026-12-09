@@ -1,0 +1,76 @@
+name: Publish MacSync-Lite v0.1.0
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-lite-v010.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: macsync-lite-v010-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TESTED_SHA: '2125f1691a4b8632536c467b041fc68260dcd044'
+      RUN_ID: '48344894861'
+      ARTIFACT_ID: '16305651527'
+      ARTIFACT_SHA: '18ee8d9c26ec6b4e94e800f0ac022c5dbd9a5b4785446fb5a2a0fef2822e2685'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tested source and original artifact provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$TESTED_SHA" HEAD
+          test -z "$(git diff --name-only "$TESTED_SHA" HEAD -- Sources Packaging Tests Package.swift Package.resolved scripts)"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg sha "$TESTED_SHA" '.head_sha == $sha and .head_branch == "main" and .status == "completed" and .conclusion == "success" and .run_attempt == 1'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/1/jobs" | jq -e '([.jobs[].name]|sort)==["local","package","smb"] and all(.jobs[];.conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" | jq -e --arg sha "$ARTIFACT_SHA" --arg commit "$TESTED_SHA" --argjson run "$RUN_ID" '.name=="macsync-lite-internal-0.1.0" and .expired==false and .size_in_bytes==136657183 and .digest==("sha256:"+$sha) and .workflow_run.id==$run and .workflow_run.head_sha==$commit'
+          mkdir -p "$RUNNER_TEMP/lite-release"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/lite-release/artifact.zip"
+          cd "$RUNNER_TEMP/lite-release"
+          printf '%s  artifact.zip\n' "$ARTIFACT_SHA" | shasum -a 256 -c -
+          mkdir payload
+          unzip -q artifact.zip -d payload
+          cd payload
+          test -f MacSync-Lite-v0.1.0-universal.dmg
+          test -f MacSync-Lite-v0.1.0-universal.zip
+          test -f rclone-provenance.txt
+          shasum -a 256 -c SHA256SUMS
+      - name: Verify installable bundle and DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lite-release"
+          mkdir extracted
+          ditto -x -k payload/MacSync-Lite-v0.1.0-universal.zip extracted
+          app="extracted/MacSync-Lite.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.peppio1.macsync-lite
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.1.0
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist")" = 1
+          lipo "$app/Contents/MacOS/MacSyncLite" -verify_arch arm64 x86_64
+          lipo "$app/Contents/Helpers/rclone" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict "$app"
+          hdiutil verify payload/MacSync-Lite-v0.1.0-universal.dmg
+      - name: Publish authorized release with verified assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/lite-release/payload"
+          if gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"; exit 1
+          fi
+          gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$TESTED_SHA" --title "MacSync-Lite v0.1.0" --notes-file docs/RELEASE_v0.1.0.md --draft "$p/MacSync-Lite-v0.1.0-universal.dmg" "$p/MacSync-Lite-v0.1.0-universal.zip" "$p/SHA256SUMS" "$p/rclone-provenance.txt"
+          gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" --json isDraft,assets | jq -e '.isDraft and ([.assets[].name]|sort)==["MacSync-Lite-v0.1.0-universal.dmg","MacSync-Lite-v0.1.0-universal.zip","SHA256SUMS","rclone-provenance.txt"] and all(.assets[];.size>0)'
+          gh release edit v0.1.0 --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" --json isDraft,tagName,url,assets | jq -e '.isDraft==false and .tagName=="v0.1.0" and (.assets|length)==4'

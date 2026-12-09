@@ -2,6 +2,10 @@ name: MacSync-Lite validation (internal only)
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '.github/workflows/publish-lite-v010.yml'
+      - 'docs/RELEASE_v0.1.0.md'
+      - '.github/workflows/validate-lite.yml'
   workflow_dispatch:
 permissions:
   contents: read
