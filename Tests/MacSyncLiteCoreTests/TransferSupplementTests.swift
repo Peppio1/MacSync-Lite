@@ -7,12 +7,13 @@ import XCTest
 final class TransferSupplementTests:XCTestCase {
     private struct Lab {
         let base:URL, source:URL, target:URL, state:URL
-        var pair:MirrorPair { MirrorPair(source:source.path,destination:target.path) }
+        let pair:MirrorPair
     }
     private func lab(_ root:URL?=nil,_ body:(Lab)throws->Void)throws {
         let fm=FileManager.default
         let base=fm.temporaryDirectory.appendingPathComponent("lite-transfer-"+UUID().uuidString).resolvingSymlinksInPath()
-        let l=Lab(base:base,source:base.appendingPathComponent("source"),target:(root ?? base).appendingPathComponent("lite-transfer-"+UUID().uuidString),state:base.appendingPathComponent("state"))
+        let source=base.appendingPathComponent("source"),target=(root ?? base).appendingPathComponent("lite-transfer-"+UUID().uuidString)
+        let l=Lab(base:base,source:source,target:target,state:base.appendingPathComponent("state"),pair:MirrorPair(source:source.path,destination:target.path))
         defer {try? fm.removeItem(at:l.target);try? fm.removeItem(at:base)}
         for path in [l.source,l.target,l.state]{try fm.createDirectory(at:path,withIntermediateDirectories:true)}
         try body(l)
@@ -126,11 +127,13 @@ final class TransferSupplementTests:XCTestCase {
             let bytes=Data(repeating:0x35,count:1_000_000)
             try write(Data([1]),"stay.jpg",under:a.source)
             try write(bytes,"album/file.dng",under:a.source)
+            try FileManager.default.createDirectory(at:b.source.appendingPathComponent("album"),withIntermediateDirectories:true)
             let pairs=[a.pair,b.pair]
             do{
                 let e=try engine(a,.rclone(helper))
                 _=try e.verifyArchive(pairs);_=try sync(e,pairs)
             }
+            try FileManager.default.removeItem(at:b.source.appendingPathComponent("album"))
             try FileManager.default.moveItem(at:a.source.appendingPathComponent("album"),to:b.source.appendingPathComponent("album"))
             do{
                 let e=try engine(a,.rclone(a.base.appendingPathComponent("missing-rclone")))
