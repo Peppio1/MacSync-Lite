@@ -113,7 +113,7 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertFalse(try LiteFileHistory.events(stateDirectory:l.state,cycle:failed,kind:.error).isEmpty)
             do{
                 let e=try engine(l,.rclone(helper))
-                _=try e.scanDestinations([l.pair])
+                // Missing helper left the previous version intact: retry without audit.
                 XCTAssertEqual(try sync(e,[l.pair]).updatedFiles,1)
                 XCTAssertEqual(try Data(contentsOf:dst),third)
                 XCTAssertEqual(try sync(e,[l.pair]).copied,0)
@@ -142,7 +142,7 @@ final class TransferSupplementTests:XCTestCase {
             }
             do{
                 let e=try engine(a,.rclone(helper))
-                _=try e.scanDestinations(pairs)
+                // Retry the failed copy using the existing snapshot.
                 _=try sync(e,pairs)
                 XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent("album/file.dng")),bytes)
                 XCTAssertFalse(FileManager.default.fileExists(atPath:a.target.appendingPathComponent("album").path))
@@ -331,5 +331,119 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertFalse(events.first?.message.contains("SENSITIVE-TEST-PATH")==true)
         }
         print("LITE_RCLONE_OBSERVABILITY live_stats=true redacted_diagnostics=true no_false_confirmation=true")
+    }
+
+    func testActualSMBRecoverPublishedCopyWithoutRecopyOrAudit()throws{
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let name="file.psd",original=Data(repeating:1,count:200_000),changed=Data(repeating:2,count:200_000)
+            let dest=l.target.appendingPathComponent(name)
+            try write(original,name,under:l.source)
+            let db:SnapshotDatabase
+            let verified:Date
+            do{
+                let e=try engine(l,.rclone(helper))
+                _=try e.verifyArchive([l.pair]);_=try sync(e,[l.pair])
+                db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                verified=try XCTUnwrap(db.read(l.pair.id)).verifiedAt
+            }
+            try write(changed,name,under:l.source)
+            let wrapper=l.base.appendingPathComponent("publish-then-error")
+            // Disposable fixture: real Rclone completes, then reports an error
+            // before the snapshot can acknowledge its publication.
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            try ("#!/bin/sh\n'"+escaped+"' \"$@\" || exit $?\nexit 7\n").write(to:wrapper,atomically:true,encoding:.utf8)
+            try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+            do{
+                let e=try engine(l,.rclone(wrapper))
+                XCTAssertThrowsError(try sync(e,[l.pair]))
+                XCTAssertEqual(try Data(contentsOf:dest),changed)
+                XCTAssertEqual(try db.pending(l.pair.id)?.quiescent,true)
+                XCTAssertTrue(try XCTUnwrap(db.read(l.pair.id)).dirty)
+            }
+            let reserved=try db.capacities()
+            let cycle=UUID()
+            do{
+                // An unavailable helper proves no second copy is needed.
+                let e=try engine(l,.rclone(l.base.appendingPathComponent("missing-rclone")))
+                let result=try sync(e,[l.pair],cycle:cycle)
+                XCTAssertEqual(result.recoveredOperations,1)
+                XCTAssertEqual(result.updatedFiles,1)
+                XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+                XCTAssertEqual(try Data(contentsOf:dest),changed)
+                XCTAssertNil(try db.pending(l.pair.id))
+                XCTAssertFalse(try XCTUnwrap(db.read(l.pair.id)).dirty)
+                XCTAssertEqual(try XCTUnwrap(db.read(l.pair.id)).verifiedAt,verified)
+                XCTAssertEqual(try db.capacities(),reserved)
+                let events=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.updated)
+                XCTAssertEqual(events.count,1)
+                XCTAssertTrue(events.first?.message.contains("byte per byte")==true)
+            }
+            // Same-sized divergent content is never accepted on metadata alone.
+            try write(original,name,under:l.source)
+            do{
+                let e=try engine(l,.rclone(wrapper))
+                XCTAssertThrowsError(try sync(e,[l.pair]))
+            }
+            let foreign=Data(repeating:3,count:200_000)
+            let sourceDate=try XCTUnwrap(FileManager.default.attributesOfItem(atPath:l.source.appendingPathComponent(name).path)[.modificationDate] as? Date)
+            try write(foreign,name,under:l.target,mtime:sourceDate)
+            do{
+                let e=try engine(l,.rclone(helper))
+                XCTAssertThrowsError(try sync(e,[l.pair]))
+                XCTAssertEqual(try Data(contentsOf:dest),foreign)
+                XCTAssertNotNil(try db.pending(l.pair.id))
+                XCTAssertTrue(try XCTUnwrap(db.read(l.pair.id)).dirty)
+            }
+        }
+        print("LITE_TARGETED_RECOVERY_SMB published_verified=true no_recopy=true no_destination_scan=true divergence_blocked=true capacity_preserved=true")
+    }
+    func testRecoveryDirectoryDeletionAndUnknownProcess()throws{
+        try lab{l in
+            let fm=FileManager.default
+            try write(Data([1]),"keep.jpg",under:l.source)
+            try write(Data([1]),"keep.jpg",under:l.target)
+            try write(Data([2]),"old.jpg",under:l.target)
+            try fm.createDirectory(at:l.source.appendingPathComponent("album"),withIntermediateDirectories:true)
+            let e=try engine(l,.native)
+            _=try e.verifyArchive([l.pair])
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let before=try XCTUnwrap(db.read(l.pair.id))
+            let pending=MutationIntent(pair:l.pair.id,path:"album",kind:.directory,previous:nil,source:try FileStamp(rawStat(l.source.appendingPathComponent("album"))),sourceParents:[:],bootSession:nil)
+            try db.beginMutation(pending)
+            try fm.createDirectory(at:l.target.appendingPathComponent("album"),withIntermediateDirectories:true)
+            // No evidence that an old worker stopped: both audit and sync block.
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:false))
+            XCTAssertThrowsError(try e.scanDestinations([l.pair]))
+            XCTAssertThrowsError(try e.verifyArchive([l.pair]))
+            XCTAssertNotNil(try db.pending(l.pair.id))
+            XCTAssertFalse(pending.safeToInspect(currentBoot:nil))
+            let oldBoot=UUID().uuidString,newBoot=UUID().uuidString
+            let crash=MutationIntent(pair:l.pair.id,path:"album",kind:.directory,previous:nil,source:pending.source,sourceParents:[:],bootSession:oldBoot)
+            XCTAssertFalse(crash.safeToInspect(currentBoot:oldBoot))
+            XCTAssertTrue(crash.safeToInspect(currentBoot:newBoot))
+            XCTAssertNotNil(MutationIntent.currentBootSession(),"Kernel boot session must be available on supported macOS")
+            try db.markQuiescent(l.pair.id)
+            // Keep mirror disabled: this reconciliation never performs a delete.
+            var sides:[MirrorEngine.ScanSide]=[]
+            let first=try e.synchronize([l.pair],mirrorEnabled:false,onScan:{sides.append($0)})
+            XCTAssertEqual(first.recoveredOperations,1)
+            XCTAssertEqual(first.createdDirectories,1)
+            XCTAssertTrue(sides.allSatisfy{$0 == .source})
+            XCTAssertNil(try db.pending(l.pair.id))
+            let old=try XCTUnwrap(db.read(l.pair.id)?.entries["old.jpg"])
+            try db.beginMutation(MutationIntent(pair:l.pair.id,path:"old.jpg",kind:.delete,previous:old,source:nil,sourceParents:[:],bootSession:nil))
+            try fm.removeItem(at:l.target.appendingPathComponent("old.jpg"))
+            try db.markQuiescent(l.pair.id)
+            sides=[]
+            let next=try e.synchronize([l.pair],mirrorEnabled:false,onScan:{sides.append($0)})
+            XCTAssertEqual(next.recoveredOperations,1)
+            XCTAssertEqual(next.deleted,1)
+            XCTAssertTrue(sides.allSatisfy{$0 == .source})
+            XCTAssertNil(try db.pending(l.pair.id))
+            XCTAssertNil(try db.read(l.pair.id)?.entries["old.jpg"])
+            XCTAssertEqual(try db.read(l.pair.id)?.verifiedAt,before.verifiedAt)
+        }
+        print("LITE_TARGETED_RECOVERY_LOCAL directory=true deletion=true unknown_process_blocked=true boot_identity=true")
     }
 }
