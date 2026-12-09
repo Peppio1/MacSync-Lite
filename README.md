@@ -20,7 +20,7 @@ Anziché rileggere l'intero archivio remoto a ogni sincronizzazione, conserva un
 | Processore | Apple Silicon e Intel (Universal) |
 | Sorgenti | Cartelle locali |
 | Destinazioni | Cartelle locali, volumi esterni e condivisioni SMB |
-| Versione pubblicata | v0.1.0 |
+| Versione pubblicata | v0.1.0 — prima versione di collaudo operativo |
 
 ## Funzionalità principali
 
@@ -73,7 +73,7 @@ MacSync-Lite e MacSync possono essere installati contemporaneamente. **Non utili
 
 ## Sicurezza e limiti
 
-> La sincronizzazione speculare non sostituisce un backup indipendente.
+> MacSync-Lite v0.1.0 è la prima versione pubblica per il collaudo operativo. La sincronizzazione speculare non sostituisce un backup indipendente.
 
 Il motore mantiene controlli sulle identità delle cartelle, sulla disponibilità dei volumi, sui conflitti di percorso e sulle cancellazioni massive. Se un'operazione lascia uno stato incerto, può essere necessaria una nuova scansione prima di riprendere.
 
