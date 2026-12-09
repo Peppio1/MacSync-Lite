@@ -1,0 +1,56 @@
+name: MacSync-Lite supplementary transfer tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Tests/MacSyncLiteCoreTests/TransferSupplementTests.swift'
+      - '.github/workflows/transfer-supplement.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transfer:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      MACSYNC_LITE_REQUIRE_SMB: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Compare original transfer arguments and pinned Rclone packaging
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 https://github.com/Peppio1/MacSync-Public.git "$RUNNER_TEMP/macsync-original"
+          test "$(git -C "$RUNNER_TEMP/macsync-original" rev-parse HEAD)" = fb867dc6f723e93e8a9e88c654f306e6f05c274e
+          cmp Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-original/Packaging/prepare-rclone.sh"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          original=(Path(os.environ['RUNNER_TEMP'])/'macsync-original/Sources/MacSyncCore/StageTransferEngine.swift').read_text()
+          lite=Path('Sources/MacSyncLiteCore/StageTransferEngine.swift').read_text()
+          def shared(s):
+              return s[s.index('    static func directArguments'):].strip()
+          assert shared(original)==shared(lite), 'Direct transfer implementation differs'
+          print('LITE_TRANSFER_PARITY direct_implementation=true rclone_package=true')
+          PY
+      - name: Install Samba binary package
+        timeout-minutes: 8
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: brew install samba
+      - name: Prepare disposable loopback SMB
+        run: bash scripts/ci/prepare-local-samba.sh
+      - name: Prepare pinned rclone
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/lite-rclone"
+          echo "MACSYNC_LITE_TEST_RCLONE=$RUNNER_TEMP/lite-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Supplementary transfer regression tests
+        run: |
+          set -eo pipefail
+          swift test --filter TransferSupplementTests 2>&1 | tee "$RUNNER_TEMP/supplement.log"
+          grep -F 'LITE_SUPPLEMENT_SMB same_size_update=true unicode=true failed_copy_preserved=true recovered=true' "$RUNNER_TEMP/supplement.log"
+          grep -F 'LITE_SUPPLEMENT_MOVE copy_before_delete=true failed_destination_preserves_previous=true' "$RUNNER_TEMP/supplement.log"
+          grep -F 'LITE_SUPPLEMENT_DELETE nonrecursive=true immutable=true' "$RUNNER_TEMP/supplement.log"
+      - if: always()
+        run: bash scripts/ci/cleanup-local-samba.sh

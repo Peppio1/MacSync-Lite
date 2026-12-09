@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
     paths-ignore:
+      - 'Tests/MacSyncLiteCoreTests/TransferSupplementTests.swift'
+      - '.github/workflows/transfer-supplement.yml'
       - 'README.md'
       - 'docs/ARCHITECTURE.md'
       - '.github/workflows/publish-lite-v010.yml'

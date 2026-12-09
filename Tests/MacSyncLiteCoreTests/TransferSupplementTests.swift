@@ -1,0 +1,170 @@
+import Foundation
+import XCTest
+@testable import MacSyncLiteCore
+
+/// Short supplementary regressions based on the original MacSync transfer tests.
+/// All files and SMB folders are disposable, never the user's archive.
+final class TransferSupplementTests:XCTestCase {
+    private struct Lab {
+        let base:URL, source:URL, target:URL, state:URL
+        var pair:MirrorPair { MirrorPair(source:source.path,destination:target.path) }
+    }
+    private func lab(_ root:URL?=nil,_ body:(Lab)throws->Void)throws {
+        let fm=FileManager.default
+        let base=fm.temporaryDirectory.appendingPathComponent("lite-transfer-"+UUID().uuidString).resolvingSymlinksInPath()
+        let l=Lab(base:base,source:base.appendingPathComponent("source"),target:(root ?? base).appendingPathComponent("lite-transfer-"+UUID().uuidString),state:base.appendingPathComponent("state"))
+        defer {try? fm.removeItem(at:l.target);try? fm.removeItem(at:base)}
+        for path in [l.source,l.target,l.state]{try fm.createDirectory(at:path,withIntermediateDirectories:true)}
+        try body(l)
+    }
+    private func write(_ data:Data,_ path:String,under root:URL,mtime:Date?=nil)throws {
+        let u=root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at:u.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try data.write(to:u)
+        if let mtime{try FileManager.default.setAttributes([.modificationDate:mtime],ofItemAtPath:u.path)}
+    }
+    private func engine(_ l:Lab,_ transfer:StageTransferEngine)throws->MirrorEngine {
+        try MirrorEngine(stateDirectory:l.state,transfer:transfer,minimumStableAge:0)
+    }
+    private func sync(_ e:MirrorEngine,_ pairs:[MirrorPair],cycle:UUID?=nil)throws->MirrorResult{
+        var sides:[MirrorEngine.ScanSide]=[]
+        let result=try e.synchronize(pairs,mirrorEnabled:true,onScan:{sides.append($0)},cycle:cycle)
+        XCTAssertFalse(sides.isEmpty)
+        XCTAssertTrue(sides.allSatisfy{$0 == .source})
+        return result
+    }
+    private func smb()throws->(URL,URL){
+        let env=ProcessInfo.processInfo.environment
+        guard env["MACSYNC_TEST_SMB_HOST"]=="127.0.0.1",env["MACSYNC_TEST_SMB_SHARE"]=="MacSyncCI",
+              let mount=env["MACSYNC_TEST_SMB_MOUNT"],let helper=env["MACSYNC_LITE_TEST_RCLONE"] else{
+            if env["MACSYNC_LITE_REQUIRE_SMB"]=="1"{throw LiteError.blocked("Required isolated SMB fixture absent")}
+            throw XCTSkip("Disposable SMB fixture not requested")
+        }
+        let root=URL(fileURLWithPath:mount,isDirectory:true)
+        XCTAssertEqual(try VolumeFingerprint.read(at:root).fileSystem.lowercased(),"smbfs")
+        return (root,URL(fileURLWithPath:helper))
+    }
+    func testOriginalTransferArgumentsAndStats(){
+        let src=URL(fileURLWithPath:"/tmp/Foto àè con spazi.psd")
+        let dst=URL(fileURLWithPath:"/Volumes/share/Foto àè con spazi.psd")
+        // Exact argument sequence from MacSync v0.19.9.
+        let original=["copyto","--config","/dev/null","--no-traverse","--ignore-times",
+                      "--retries","1","--low-level-retries","1","--multi-thread-streams","0",
+                      "--local-no-clone","--buffer-size","16Mi","--use-json-log","--stats","1s",
+                      "--stats-log-level","INFO","--log-level","INFO"]
+        XCTAssertEqual(StageTransferEngine.directArguments(source:src,destination:dst,newFile:true),original+["--immutable","--",src.path,dst.path])
+        XCTAssertEqual(StageTransferEngine.directArguments(source:src,destination:dst,newFile:false),original+["--",src.path,dst.path])
+        let parsed=StageTransferEngine.parseStats(Data(#"{"stats":{"bytes":42,"elapsedTime":2.5}}"#.utf8))
+        XCTAssertEqual(parsed?.0,42);XCTAssertEqual(parsed?.1,2.5)
+        XCTAssertNil(StageTransferEngine.parseStats(Data("invalid".utf8)))
+        XCTAssertNil(StageTransferEngine.parseStats(Data(#"{"stats":{"bytes":10,"elapsedTime":0}}"#.utf8)))
+    }
+    private final class CancelFlag:@unchecked Sendable{
+        private let lock=NSLock()
+        private var value=false
+        func cancel(){lock.lock();value=true;lock.unlock()}
+        var active:Bool{lock.lock();defer{lock.unlock()};return !value}
+    }
+    func testSilentAndStubbornTransferCancellation()throws{
+        try lab{l in
+            for ignoresTerm in [false,true]{
+                let helper=l.base.appendingPathComponent("silent-\(ignoresTerm)")
+                let script="#!/bin/sh\n"+(ignoresTerm ? "trap '' TERM\n":"")+"exec /bin/sleep 12\n"
+                try script.write(to:helper,atomically:true,encoding:.utf8)
+                try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:helper.path)
+                let flag=CancelFlag(),started=ProcessInfo.processInfo.systemUptime
+                DispatchQueue.global().asyncAfter(deadline:.now()+0.2){flag.cancel()}
+                XCTAssertThrowsError(try StageTransferEngine.rcloneDirect(helper).pathOperation("mkdir",url:l.target,shouldContinue:{flag.active})){error in
+                    guard case SeedVerificationError.cancelled=error else{XCTFail("Unexpected \(error)");return}
+                }
+                XCTAssertLessThan(ProcessInfo.processInfo.systemUptime-started,5.0)
+            }
+        }
+    }
+    func testActualSMBSameSizePSDUpdateAndFailureRecovery()throws{
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let name="album/Foto àè con spazi.psd",date=Date(timeIntervalSince1970:1700000000)
+            let first=Data(repeating:0x25,count:2_000_000),second=Data(repeating:0x42,count:2_000_000),third=Data(repeating:0x68,count:3_000_000)
+            let dst=l.target.appendingPathComponent(name)
+            try write(first,name,under:l.source,mtime:date)
+            do{
+                let e=try engine(l,.rclone(helper))
+                _=try e.verifyArchive([l.pair])
+                XCTAssertEqual(try sync(e,[l.pair]).newFiles,1)
+                XCTAssertEqual(try Data(contentsOf:dst),first)
+                // Same length and restored mtime: the local source proof must
+                // still notice the change (ctime/inode metadata).
+                try write(second,name,under:l.source,mtime:date)
+                XCTAssertEqual(try sync(e,[l.pair]).updatedFiles,1)
+                XCTAssertEqual(try Data(contentsOf:dst),second)
+                XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            }
+            try write(third,name,under:l.source)
+            let failed=UUID()
+            do{
+                let e=try engine(l,.rclone(l.base.appendingPathComponent("missing-rclone")))
+                XCTAssertThrowsError(try sync(e,[l.pair],cycle:failed))
+                XCTAssertEqual(try Data(contentsOf:dst),second)
+                XCTAssertThrowsError(try sync(e,[l.pair]))
+            }
+            XCTAssertTrue(try LiteFileHistory.events(stateDirectory:l.state,cycle:failed,kind:.updated).isEmpty)
+            XCTAssertFalse(try LiteFileHistory.events(stateDirectory:l.state,cycle:failed,kind:.error).isEmpty)
+            do{
+                let e=try engine(l,.rclone(helper))
+                _=try e.scanDestinations([l.pair])
+                XCTAssertEqual(try sync(e,[l.pair]).updatedFiles,1)
+                XCTAssertEqual(try Data(contentsOf:dst),third)
+                XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            }
+        }
+        print("LITE_SUPPLEMENT_SMB same_size_update=true unicode=true failed_copy_preserved=true recovered=true")
+    }
+    func testActualSMBMoveBetweenPairsFailureBeforeDeletion()throws{
+        let (root,helper)=try smb()
+        try lab(root){a in try lab(root){b in
+            let bytes=Data(repeating:0x35,count:1_000_000)
+            try write(Data([1]),"stay.jpg",under:a.source)
+            try write(bytes,"album/file.dng",under:a.source)
+            let pairs=[a.pair,b.pair]
+            do{
+                let e=try engine(a,.rclone(helper))
+                _=try e.verifyArchive(pairs);_=try sync(e,pairs)
+            }
+            try FileManager.default.moveItem(at:a.source.appendingPathComponent("album"),to:b.source.appendingPathComponent("album"))
+            do{
+                let e=try engine(a,.rclone(a.base.appendingPathComponent("missing-rclone")))
+                XCTAssertThrowsError(try sync(e,pairs))
+                XCTAssertEqual(try Data(contentsOf:a.target.appendingPathComponent("album/file.dng")),bytes)
+            }
+            do{
+                let e=try engine(a,.rclone(helper))
+                _=try e.scanDestinations(pairs)
+                _=try sync(e,pairs)
+                XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent("album/file.dng")),bytes)
+                XCTAssertFalse(FileManager.default.fileExists(atPath:a.target.appendingPathComponent("album").path))
+            }
+        }}
+        print("LITE_SUPPLEMENT_MOVE copy_before_delete=true failed_destination_preserves_previous=true")
+    }
+    func testActualSMBNonRecursiveDeleteAndImmutableCopy()throws{
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let direct=StageTransferEngine.rcloneDirect(helper)
+            let folder=l.target.appendingPathComponent("protected")
+            try direct.pathOperation("mkdir",url:folder,shouldContinue:{true})
+            let target=folder.appendingPathComponent("unknown.jpg")
+            let old=Data([1,2,3]),new=Data([4,5,6,7])
+            try old.write(to:target)
+            let src=l.source.appendingPathComponent("new.jpg")
+            try new.write(to:src)
+            XCTAssertThrowsError(try direct.pathOperation("rmdir",url:folder,shouldContinue:{true}))
+            XCTAssertEqual(try Data(contentsOf:target),old)
+            XCTAssertThrowsError(try direct.copyDirect(source:src,destination:target,newFile:true,shouldContinue:{true},progress:{_,_ in}))
+            XCTAssertEqual(try Data(contentsOf:target),old)
+            XCTAssertThrowsError(try direct.pathOperation("purge",url:folder,shouldContinue:{true}))
+            XCTAssertEqual(try Data(contentsOf:target),old)
+        }
+        print("LITE_SUPPLEMENT_DELETE nonrecursive=true immutable=true")
+    }
+}
