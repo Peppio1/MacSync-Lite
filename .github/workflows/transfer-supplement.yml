@@ -54,5 +54,6 @@ jobs:
           grep -F 'LITE_SUPPLEMENT_MOVE copy_before_delete=true failed_destination_preserves_previous=true' "$RUNNER_TEMP/supplement.log"
           grep -F 'LITE_SUPPLEMENT_DELETE nonrecursive=true immutable=true' "$RUNNER_TEMP/supplement.log"
           grep -F 'LITE_SMB_STAGING_POLICY native_blocked=true missing_rclone_no_fallback=true technical_folders_preserved=true' "$RUNNER_TEMP/supplement.log"
+          grep -F 'LITE_LOCAL_STAGING_POLICY verified_incomplete_removed=true unknown_preserved=true' "$RUNNER_TEMP/supplement.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh

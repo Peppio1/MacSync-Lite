@@ -204,4 +204,26 @@ final class TransferSupplementTests:XCTestCase {
         }
         print("LITE_SMB_STAGING_POLICY native_blocked=true missing_rclone_no_fallback=true technical_folders_preserved=true")
     }
+
+    func testLocalVerifiedIncompleteTemporaryIsRemoved()throws{
+        try lab{l in
+            let fm=FileManager.default
+            let staging=l.target.appendingPathComponent(".macsync-lite-staging")
+            try fm.createDirectory(at:staging,withIntermediateDirectories:true)
+            let unknown=staging.appendingPathComponent("previous.partial")
+            try Data([8,9]).write(to:unknown)
+            try write(Data([1,2,3,4]),"file.psd",under:l.source)
+            let helper=l.base.appendingPathComponent("incomplete-rclone")
+            // Deliberately return success with an incomplete staged file.
+            try "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf x > \"$last\"\n".write(to:helper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:helper.path)
+            let e=try engine(l,.rclone(helper))
+            _=try e.verifyArchive([l.pair])
+            XCTAssertThrowsError(try sync(e,[l.pair]))
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("file.psd").path))
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath:staging.path),["previous.partial"])
+            XCTAssertEqual(try Data(contentsOf:unknown),Data([8,9]))
+        }
+        print("LITE_LOCAL_STAGING_POLICY verified_incomplete_removed=true unknown_preserved=true")
+    }
 }
