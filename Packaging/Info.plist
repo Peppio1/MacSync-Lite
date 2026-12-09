@@ -14,4 +14,10 @@
 <key>NSDocumentsFolderUsageDescription</key><string>Accesso alle cartelle sorgenti selezionate.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Accesso alla destinazione SMB selezionata.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Accesso ai volumi selezionati.</string>
+<key>SUFeedURL</key><string>https://github.com/Peppio1/MacSync-Lite/releases/latest/download/appcast.xml</string>
+<key>SURequireSignedFeed</key><true/>
+<key>SUVerifyUpdateBeforeExtraction</key><true/>
+<key>SUEnableAutomaticChecks</key><false/>
+<key>SUAutomaticallyUpdate</key><false/>
+<key>MacSyncLiteProductionTrust</key><false/>
 </dict></plist>

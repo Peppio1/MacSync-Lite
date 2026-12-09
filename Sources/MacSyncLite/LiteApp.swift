@@ -38,6 +38,8 @@ private final class Cancellation: @unchecked Sendable {
     @Published var nextSync:Date?
     @Published var result:MirrorResult?
     @Published var ready=false
+    @Published var updateMode=false
+    private var updateSession:SignedUpdateSession?
     @Published var log:[String]=[]
     private let state=FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("MacSync-Lite",isDirectory:true)
     private var appLock:ExclusiveArchiveLock?
@@ -64,6 +66,41 @@ private final class Cancellation: @unchecked Sendable {
         guard appLock != nil else{return}
         do {try JSONEncoder().encode(settings).write(to:state.appendingPathComponent("settings.json"),options:.atomic)}
         catch{ready=false;status="Impossibile salvare la configurazione: "+error.localizedDescription}
+    }
+    func prepareUpdate(_ release:StableUpdateRelease) {
+        guard ready,!busy,!updateMode else {
+            status="Terminare la sincronizzazione o la verifica prima di aggiornare.";return
+        }
+        let installed=Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.1.0"
+        let requested=String(release.tagName.dropFirst(release.tagName.hasPrefix("v") ? 1:0))
+        guard release.isNewer(than:installed),
+              SignedUpdatePolicy.accepts(installed:installed,requested:requested,offered:requested,channel:nil,asset:SignedUpdatePolicy.assetURL(version:requested)),
+              Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true else {
+            status="Aggiornamento non autorizzato per questa versione.";return
+        }
+        updateMode=true;ready=false
+        let directory=state
+        status="Backup locale prima dell'aggiornamento…"
+        DispatchQueue.global(qos:.utility).async {
+            do {
+                _=try LiteUpdateBackup.create(in:directory)
+                DispatchQueue.main.async {
+                    do {
+                        let session=SignedUpdateSession(installed:installed,requested:requested)
+                        self.updateSession=session
+                        self.status="Aggiornamento in corso. Sincronizzazione sospesa fino al riavvio."
+                        try session.start()
+                    } catch {
+                        self.status="Aggiornamento non avviato: "+error.localizedDescription+". Riavvia MacSync-Lite."
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.updateMode=false;self.ready=true
+                    self.status="Backup aggiornamento non riuscito: "+error.localizedDescription
+                }
+            }
+        }
     }
     func addPair(){settings.pairs.append(MirrorPair(source:"",destination:""))}
     func choose(_ id:UUID,source:Bool) {
@@ -184,7 +221,7 @@ private struct Dashboard: View {
                     Image(systemName:"arrow.triangle.2.circlepath").font(.system(size:32)).foregroundStyle(.blue)
                     VStack(alignment:.leading){Text("MacSync-Lite").font(.largeTitle.bold());Text("Mirroring incrementale a snapshot").foregroundStyle(.secondary)}
                     Spacer()
-                    Text("0.1.0 · sviluppo").font(.caption)
+                    Text("v"+(Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.1.0")).font(.caption)
                 }
                 GroupBox("Stato e operazioni"){
                     VStack(alignment:.leading,spacing:10){
@@ -271,14 +308,40 @@ private struct Dashboard: View {
 }
 @main @MainActor struct LiteApp:App {
     @StateObject private var model=Model()
+    @StateObject private var updates=SoftwareUpdateController()
     var body:some Scene {
-        WindowGroup("MacSync-Lite"){Dashboard(model:model)}
+        WindowGroup("MacSync-Lite"){
+            VStack(spacing:0){
+                Dashboard(model:model)
+                HStack{
+                    Toggle("Controllo aggiornamenti automatico",isOn:Binding(get:{updates.automatic},set:{updates.setAutomatic($0)})).disabled(model.updateMode)
+                    Spacer()
+                    Text(updates.status).font(.caption).lineLimit(2)
+                    Button("Verifica aggiornamenti"){updates.check()}.disabled(model.busy || model.updateMode || updates.checking)
+                    if updates.available != nil {
+                        Button("Aggiorna…"){updates.showAvailable()}.disabled(model.busy || model.updateMode)
+                    }
+                }.padding(12)
+            }.task {
+                updates.onPrepareSignedUpdate={release in
+                    model.prepareUpdate(release)
+                    if model.updateMode {updates.stop()}
+                }
+                if Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true {updates.start()}
+            }
+        }
+        .commands {
+            CommandGroup(after:.appInfo){
+                Button("Verifica aggiornamenti…"){updates.check()}.disabled(model.busy || model.updateMode || updates.checking)
+            }
+        }
         MenuBarExtra("MacSync-Lite",systemImage:"arrow.triangle.2.circlepath"){
             Text(model.status)
             Button("Verifica archivio"){model.start(audit:true)}.disabled(model.busy || !model.ready)
             Button("Sincronizza ora"){model.start(audit:false)}.disabled(model.busy || !model.ready)
             if model.busy {Button("Interrompi"){model.stop()}}
             Divider()
+            Button("Verifica aggiornamenti…"){updates.check()}.disabled(model.busy || model.updateMode || updates.checking)
             Button("Esci"){NSApplication.shared.terminate(nil)}.disabled(model.busy)
         }
     }
