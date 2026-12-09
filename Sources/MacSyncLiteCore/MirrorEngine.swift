@@ -134,8 +134,11 @@ public final class MirrorEngine {
             guard !listed.contains(where:{ !exact($0,parent.name) && WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(new) }) else {
                 throw MountedCopyError.destinationConflict
             }
-            let rc=try parent.withFD{fd in parent.name.withCString{old in new.withCString{renameatx_np(fd,old,fd,$0,UInt32(RENAME_EXCL))}}}
-            guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+            try parent.withFD{fd in
+                guard try parent.checkedLeaf(fd)==current else { throw MountedCopyError.sourceChanging }
+                let rc=parent.name.withCString{old in new.withCString{renameatx_np(fd,old,fd,$0,UInt32(RENAME_EXCL))}}
+                guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+            }
             let final=try FileStamp(rawStat(parent.url.appendingPathComponent(new)))
             guard final.sameObject(original) else { throw MountedCopyError.sourceChanging }
         }
@@ -243,19 +246,49 @@ public final class MirrorEngine {
         try transfer.copy(source:sourceURL,staging:staged,shouldContinue:{ !cancelled() },progress:{_,_ in})
         try check(p,cancelled)
         guard let transferred=try stagingParent.item(),transferred.kind == .file,transferred.size==expected.size else { throw MountedCopyError.stagingIncomplete }
-        try FileManager.default.setAttributes([.modificationDate:Date(timeIntervalSince1970:expected.modified)],ofItemAtPath:staged.path)
+        // Set mtime only on the opened, identity-checked temporary.
+        if abs(transferred.modified-expected.modified)>2 {
+            try stagingParent.withFD { directory in
+                let fd=temporary.withCString{openat(directory,$0,O_WRONLY|O_NOFOLLOW|O_CLOEXEC)}
+                guard fd>=0 else { throw MountedCopyError.stagingIncomplete }
+                defer { Darwin.close(fd) }
+                var actual=stat()
+                guard fstat(fd,&actual)==0,actual.st_dev==p.targetDevice,
+                      try FileStamp(actual)==transferred else { throw MountedCopyError.stagingIncomplete }
+                var times=[actual.st_atimespec,timespec(tv_sec:Int(expected.mSec),tv_nsec:Int(expected.mNS))]
+                guard times.withUnsafeMutableBufferPointer({futimens(fd,$0.baseAddress)})==0 else {
+                    throw MountedCopyError.copyFailed(Int(errno))
+                }
+            }
+        }
         try check(p,cancelled)
         guard try source.item()==expected,let ready=try stagingParent.item(),
               ready.kind == .file,ready.sameObject(transferred),ready.size==expected.size,
               abs(ready.modified-expected.modified)<=2 else { throw MountedCopyError.stagingIncomplete }
         try expectedTarget(plan.target[path],actual:target.item())
-        let rc=try stagingParent.withFD{from in try target.withFD{to in
-            temporary.withCString{a in target.name.withCString{b in
+        try stagingParent.withFD{from in try target.withFD{to in
+            guard try stagingParent.checkedLeaf(from)==ready,
+                  try target.checkedLeaf(to)==plan.target[path]?.target else { throw MountedCopyError.destinationChanging }
+            let rc=temporary.withCString{a in target.name.withCString{b in
                 if plan.target[path]==nil { return renameatx_np(from,a,to,b,UInt32(RENAME_EXCL)) }
                 return renameat(from,a,to,b)
             }}
+            if rc==0 { return }
+            let code=errno
+            // Same exclusive fallback used in the original MacSync.
+            // Never replace an unexpected file after an unsupported rename.
+            guard plan.target[path]==nil,code==ENOTSUP,p.binding.target.volume.fileSystem.lowercased()=="smbfs",
+                  try stagingParent.checkedLeaf(from)==ready,
+                  try target.checkedLeaf(to)==nil else { throw MountedCopyError.copyFailed(Int(code)) }
+            let linked=temporary.withCString{a in target.name.withCString{b in linkat(from,a,to,b,0)}}
+            guard linked==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+            guard let linkedStage=try stagingParent.checkedLeaf(from),
+                  let linkedTarget=try target.checkedLeaf(to),
+                  linkedStage.sameObject(ready),linkedStage==linkedTarget,
+                  linkedStage.metadataMatches(ready) else { throw MountedCopyError.destinationChanging }
+            guard !cancelled() else { throw SeedVerificationError.cancelled }
+            guard temporary.withCString({unlinkat(from,$0,0)})==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
         }}
-        guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
         try check(p,cancelled)
         guard let actual=try target.item(),actual.kind == .file,actual.size==expected.size,
               actual.sameObject(ready),abs(actual.modified-expected.modified)<=2,
@@ -283,8 +316,12 @@ public final class MirrorEngine {
             throw MountedCopyError.sourceChanging
         }
         try check(p,cancelled)
-        let rc=try parent.withFD{fd in parent.name.withCString{unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)}}
-        guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+        try parent.withFD{fd in
+            guard try parent.checkedLeaf(fd)==actual else { throw MountedCopyError.destinationChanging }
+            guard parent.name.withCString({unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)})==0 else {
+                throw MountedCopyError.copyFailed(Int(errno))
+            }
+        }
         try check(p,cancelled)
         guard try parent.item()==nil else { throw MountedCopyError.destinationChanging }
     }
@@ -297,10 +334,9 @@ public final class MirrorEngine {
         for (config,pair) in try pairs(configuration) {
             plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames))
         }
-        var dirty=Set<UUID>()
-        func begin(_ id:UUID)throws {
-            if !dirty.contains(id) { try db.dirty(id,true);dirty.insert(id) }
-        }
+        // Persist intent for exactly one operation. Completion updates the
+        // corresponding row and clears the intent in a single transaction.
+        func begin(_ id:UUID)throws { try db.dirty(id,true) }
         do {
             // Across ALL mappings, publish new copies before any delete.
             // A move between source folders never deletes the old mirror
@@ -310,13 +346,17 @@ public final class MirrorEngine {
                 for path in plan.directories {
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let created=try createDirectory(path,plan:plan,cancelled:cancelled)
-                    try db.put(plan.config.id,path,created)
+                    try db.complete(plan.config.id,path:path,entry:created)
                     plan.target[path]=created
-                    result.createdDirectories+=1
+                    result.createdDirectories+=1;result.destinationEntries+=1
                 }
                 for path in plan.copies {
                     try check(plan.pair,cancelled);try begin(plan.config.id)
-                    try db.put(plan.config.id,path,copy(path,plan:plan,cancelled:cancelled));result.copied+=1
+                    let copied=try copy(path,plan:plan,cancelled:cancelled)
+                    try db.complete(plan.config.id,path:path,entry:copied)
+                    if plan.target[path]==nil { result.destinationEntries+=1 }
+                    plan.target[path]=copied
+                    result.copied+=1
                 }
                 plans[index]=plan
             }
@@ -325,18 +365,17 @@ public final class MirrorEngine {
                     for path in plan.deletes {
                         try check(plan.pair,cancelled);try begin(plan.config.id)
                         try delete(path,plan:plan,cancelled:cancelled)
-                        try db.remove(plan.config.id,path);result.deleted+=1
+                        try db.complete(plan.config.id,path:path,entry:nil);result.deleted+=1;result.destinationEntries-=1
                     }
                 }
             }
             for plan in plans { try check(plan.pair,cancelled) }
-            for id in dirty { try db.dirty(id,false) }
             for plan in plans {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
             }
         } catch {
-            // Already committed rows remain recorded. Dirty stays set until
-            // a complete successful verification, including after a crash.
+            // Already committed rows remain recorded. Only an operation
+            // whose completion was not committed leaves its pair dirty.
             for plan in plans { try? db.log(plan.config.id,"interruzione","Verificare eventuale snapshot non confermato") }
             throw error
         }

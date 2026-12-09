@@ -120,20 +120,26 @@ struct SafeParent {
         guard fstat(fd,&s)==0,s.st_dev==device,try FileStamp(s).sameObject(stamp) else { throw MountedCopyError.volumeChanged }
         return try action(fd)
     }
+    func checkedLeaf(_ fd:Int32) throws -> FileStamp? {
+        var s=stat()
+        let rc=name.withCString{fstatat(fd,$0,&s,AT_SYMLINK_NOFOLLOW)}
+        if rc != 0 {
+            guard errno==ENOENT else { throw MountedCopyError.destinationChanging }
+            return nil
+        }
+        guard s.st_dev==device else { throw MountedCopyError.volumeChanged }
+        return try FileStamp(s)
+    }
     func item() throws -> FileStamp? {
         let names=try FileManager.default.contentsOfDirectory(atPath:url.path)
         let aliases=names.filter{WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(name)}
         if aliases.isEmpty {
-            var s=stat()
-            let rc=try withFD{fd in name.withCString{fstatat(fd,$0,&s,AT_SYMLINK_NOFOLLOW)}}
-            guard rc != 0,errno==ENOENT else { throw MountedCopyError.destinationConflict }
+            guard try withFD({try checkedLeaf($0)})==nil else { throw MountedCopyError.destinationConflict }
             return nil
         }
         guard aliases.count==1,exact(aliases[0],name) else { throw MountedCopyError.destinationConflict }
-        var s=stat()
-        let rc=try withFD{fd in name.withCString{fstatat(fd,$0,&s,AT_SYMLINK_NOFOLLOW)}}
-        guard rc==0,s.st_dev==device else { throw MountedCopyError.destinationChanging }
-        return try FileStamp(s)
+        guard let actual=try withFD({try checkedLeaf($0)}) else { throw MountedCopyError.destinationChanging }
+        return actual
     }
 }
 func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true, expectedDirectory:((String)->FileStamp?)?=nil) throws -> SafeParent? {

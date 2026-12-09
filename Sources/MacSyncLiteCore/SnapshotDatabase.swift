@@ -111,6 +111,13 @@ final class SnapshotDatabase {
     func remove(_ id:UUID,_ path:String)throws {
         try statement("DELETE FROM lite_entry WHERE pair=? AND path=?"){s in try bind(id.uuidString,1,s);try bind(path,2,s);try done(s)}
     }
+    func complete(_ id:UUID,path:String,entry:SnapshotEntry?)throws {
+        try transaction {
+            if let entry { try put(id,path,entry) }
+            else { try remove(id,path) }
+            try dirty(id,false)
+        }
+    }
     func log(_ id:UUID,_ action:String,_ result:String)throws {
         try statement("INSERT INTO lite_history(time,pair,action,result) VALUES(?,?,?,?)"){s in
             guard sqlite3_bind_double(s,1,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
