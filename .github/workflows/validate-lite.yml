@@ -6,6 +6,8 @@ on:
       - '.github/workflows/publish-lite-v010.yml'
       - 'docs/RELEASE_v0.1.0.md'
       - '.github/workflows/validate-lite.yml'
+      - '.github/workflows/ui-preview-lite.yml'
+      - '.github/ui-preview/**'
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,0 +1,44 @@
+name: MacSync-Lite native UI capture
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ui-preview-lite.yml'
+      - '.github/ui-preview/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macsync-lite-native-ui-capture
+  cancel-in-progress: true
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Render actual production SwiftUI views in AppKit
+        env:
+          LITE_UI_CAPTURE_DIR: ${{ runner.temp }}/macsync-lite-ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+          python3 .github/ui-preview/prepare-capture.py Sources/MacSyncLite/LiteApp.swift .github/ui-preview/Capture.swift
+          swift run --product MacSyncLite 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
+          grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
+          git restore -- Sources/MacSyncLite/LiteApp.swift
+          git diff --exit-code
+          for name in 01-primo-avvio-chiaro 02-primo-avvio-scuro 03-configurato-chiaro 04-configurato-scuro 05-finestra-compatta 06-sincronizzazione-in-corso; do
+            test -s "$LITE_UI_CAPTURE_DIR/$name.png"
+            sips -g pixelWidth -g pixelHeight "$LITE_UI_CAPTURE_DIR/$name.png"
+          done
+          test "$(find "$LITE_UI_CAPTURE_DIR" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')" = 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacSync-Lite-native-UI
+          path: ${{ runner.temp }}/macsync-lite-ui/*.png
+          if-no-files-found: error
+          retention-days: 7
