@@ -37,8 +37,9 @@ jobs:
       - name: Validate actual SMB transfers and persistent snapshot
         run: |
           set -o pipefail
-          swift test --filter SnapshotMirrorTests/testActualSMBAndRclonePersistentDelta 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
+          swift test --filter 'SnapshotMirrorTests/testActualSMB' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_SMB_REAL passed=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false' "$RUNNER_TEMP/lite-smb.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:

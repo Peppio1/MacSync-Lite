@@ -218,6 +218,74 @@ final class SnapshotMirrorTests:XCTestCase {
             withExtendedLifetime(e) { }
         }
     }
+    func testActualSMBRemountPreservesSnapshot()throws {
+        let env=ProcessInfo.processInfo.environment
+        guard env["MACSYNC_TEST_SMB_HOST"]=="127.0.0.1",
+              env["MACSYNC_TEST_SMB_SHARE"]=="MacSyncCI",
+              let mountPath=env["MACSYNC_TEST_SMB_MOUNT"],
+              let fixturePath=env["MACSYNC_TEST_SMB_ROOT"],
+              let runner=env["RUNNER_TEMP"],
+              let executable=env["MACSYNC_LITE_TEST_RCLONE"] else {
+            if env["MACSYNC_LITE_REQUIRE_SMB"]=="1" {XCTFail("Required disposable SMB fixture absent");return}
+            throw XCTSkip("Disposable SMB fixture not requested")
+        }
+        let root=URL(fileURLWithPath:mountPath,isDirectory:true)
+        let fixture=URL(fileURLWithPath:fixturePath,isDirectory:true)
+        guard fixture.lastPathComponent=="macsync-smb-fixture",
+              fixture.path.hasPrefix(runner+"/"),
+              root.path==fixture.appendingPathComponent("mounted").path,
+              try VolumeFingerprint.read(at:root).fileSystem.lowercased()=="smbfs" else {
+            XCTFail("Unexpected disposable SMB fixture");return
+        }
+        func run(_ binary:String,_ args:[String])throws->Int32 {
+            let process=Process()
+            process.executableURL=URL(fileURLWithPath:binary)
+            process.arguments=args
+            process.standardOutput=FileHandle.nullDevice
+            process.standardError=FileHandle.nullDevice
+            process.standardInput=FileHandle.nullDevice
+            try process.run();process.waitUntilExit()
+            return process.terminationStatus
+        }
+        let auth=try String(contentsOf:fixture.appendingPathComponent("smbclient-auth"),encoding:.utf8)
+        let fields=auth.split(separator:"\n").map(String.init)
+        let user=String(try XCTUnwrap(fields.first{$0.hasPrefix("username = ")}).dropFirst("username = ".count))
+        let password=String(try XCTUnwrap(fields.first{$0.hasPrefix("password = ")}).dropFirst("password = ".count))
+        try lab(root){l in
+            try write("keep","keep.jpg",l.source)
+            try write("old","old.jpg",l.source)
+            let e=try engine(l,.rclone(URL(fileURLWithPath:executable)))
+            _=try e.verifyArchive([l.pair])
+            XCTAssertEqual(try runCycle(e,[l.pair]).copied,2)
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let before=try XCTUnwrap(db.read(l.pair.id))
+            let binding=try DirectoryBinding.read(l.target)
+            XCTAssertEqual(try run("/sbin/umount",[root.path]),0)
+            try write("new","new.jpg",l.source)
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("old.jpg"))
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+            let offline=try XCTUnwrap(db.read(l.pair.id))
+            XCTAssertEqual(offline.entries,before.entries)
+            XCTAssertEqual(offline.verifiedAt,before.verifiedAt)
+            XCTAssertFalse(offline.dirty)
+            let first=try run("/sbin/mount_smbfs",["-f","0666","-d","0777","-N","//\(user)@127.0.0.1/MacSyncCI",root.path])
+            if first != 0 {
+                XCTAssertEqual(try run("/sbin/mount_smbfs",["-f","0666","-d","0777","//\(user):\(password)@127.0.0.1/MacSyncCI",root.path]),0)
+            }
+            XCTAssertEqual(try DirectoryBinding.read(l.target),binding)
+            let resumed=try runCycle(e,[l.pair])
+            XCTAssertEqual(resumed.copied,1)
+            XCTAssertEqual(resumed.deleted,1)
+            XCTAssertEqual(try read("new.jpg",l.target),"new")
+            XCTAssertEqual(try read("keep.jpg",l.target),"keep")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("old.jpg").path))
+            let after=try XCTUnwrap(db.read(l.pair.id))
+            XCTAssertEqual(after.verifiedAt,before.verifiedAt)
+            XCTAssertFalse(after.dirty)
+            XCTAssertEqual(Set(after.entries.keys),["keep.jpg","new.jpg"])
+            print("LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false")
+        }
+    }
     func testActualSMBAndRclonePersistentDelta()throws {
         let env=ProcessInfo.processInfo.environment
         guard env["MACSYNC_TEST_SMB_HOST"]=="127.0.0.1",
