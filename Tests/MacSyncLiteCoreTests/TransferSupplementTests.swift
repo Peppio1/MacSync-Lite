@@ -293,4 +293,39 @@ final class TransferSupplementTests:XCTestCase {
         XCTAssertEqual(rows,prior)
         XCTAssertEqual(rows[1].reserveBytes,3_000_000)
     }
+
+    func testRcloneLiveProgressAndRedactedFailureHistory()throws{
+        try lab{l in
+            let fm=FileManager.default,helper=l.base.appendingPathComponent("stats-helper")
+            try write(Data([1,2,3,4]),"file.psd",under:l.source)
+            let script="""
+            #!/bin/sh
+            /bin/sleep 0.6
+            printf '%s\\n' '{"stats":{"bytes":2,"elapsedTime":1.0}}' >&2
+            /bin/sleep 0.6
+            printf '%s\\n' '{"stats":{"bytes":4,"elapsedTime":2.0}}' >&2
+            printf '%s\\n' '{"level":"error","msg":"permission denied /private/SENSITIVE-TEST-PATH"}' >&2
+            exit 7
+            """
+            try script.write(to:helper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:helper.path)
+            let e=try engine(l,.rclone(helper))
+            _=try e.verifyArchive([l.pair])
+            let cycle=UUID()
+            var progress:[LiteProgress]=[]
+            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true,onProgress:{progress.append($0)},cycle:cycle)){error in
+                XCTAssertTrue(error.localizedDescription.contains("permessi insufficienti"))
+                XCTAssertFalse(error.localizedDescription.contains("SENSITIVE-TEST-PATH"))
+            }
+            let samples=progress.filter{$0.transferBytesPerSecond != nil}
+            XCTAssertFalse(samples.isEmpty)
+            XCTAssertTrue(samples.allSatisfy{$0.transferBytesPerSecond==2 && $0.bytes==0 && $0.completed==0})
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("file.psd").path))
+            let events=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.error)
+            XCTAssertEqual(events.count,1)
+            XCTAssertTrue(events.first?.message.contains("permessi insufficienti")==true)
+            XCTAssertFalse(events.first?.message.contains("SENSITIVE-TEST-PATH")==true)
+        }
+        print("LITE_RCLONE_OBSERVABILITY live_stats=true redacted_diagnostics=true no_false_confirmation=true")
+    }
 }
