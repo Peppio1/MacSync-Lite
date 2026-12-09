@@ -8,6 +8,8 @@ on:
       - 'README.md'
       - 'docs/ARCHITECTURE.md'
       - '.github/workflows/publish-lite-v010.yml'
+      - '.github/workflows/publish-lite-v011.yml'
+      - 'docs/RELEASE_v0.1.1.md'
       - 'docs/RELEASE_v0.1.0.md'
       - '.github/workflows/validate-lite.yml'
       - '.github/workflows/ui-preview-lite.yml'
@@ -55,9 +57,14 @@ jobs:
       - name: Validate actual SMB transfers and persistent snapshot
         run: |
           set -o pipefail
-          swift test --filter 'SnapshotMirrorTests/testActualSMB' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
+          swift test --filter 'SnapshotMirrorTests/testActualSMB|TransferSupplementTests' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_SMB_REAL passed=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_TARGETED_RECOVERY_SMB published_verified=true no_recopy=true no_destination_scan=true divergence_blocked=true capacity_preserved=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_TARGETED_RECOVERY_LOCAL directory=true deletion=true unknown_process_blocked=true boot_identity=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_CAPACITY_POLICY reserve_15=true peak_copy=true shared_volume=true persistent=true source_scan_unchanged=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_RCLONE_OBSERVABILITY live_stats=true redacted_diagnostics=true no_false_confirmation=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_SMB_STAGING_POLICY native_blocked=true missing_rclone_no_fallback=true technical_folders_preserved=true' "$RUNNER_TEMP/lite-smb.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
@@ -76,10 +83,10 @@ jobs:
           bash Packaging/build-internal.sh dist
           rm -rf "$RUNNER_TEMP/lite-lab-key"
       - name: Verify Sparkle install and tamper rejection
-        run: bash Packaging/test-sparkle-signing.sh dist/MacSync-Lite-v0.1.0-universal.zip
+        run: bash Packaging/test-sparkle-signing.sh dist/MacSync-Lite-v0.1.1-universal.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: macsync-lite-internal-0.1.0
+          name: macsync-lite-internal-0.1.1
           path: |
             dist/*.dmg
             dist/*.zip

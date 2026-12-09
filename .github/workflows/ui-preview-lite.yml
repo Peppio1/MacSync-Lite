@@ -7,6 +7,7 @@ on:
       - '.github/ui-preview/**'
       - 'Sources/MacSyncLite/**'
       - 'Sources/MacSyncLiteCore/**'
+      - 'Packaging/Info.plist'
   workflow_dispatch:
 permissions:
   contents: read

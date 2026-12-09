@@ -57,10 +57,10 @@ codesign --force --sign - "$app/Contents/Helpers/rclone"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.peppio1.macsync-lite
-ditto -c -k --sequesterRsrc --keepParent "$app" "$out/MacSync-Lite-v0.1.0-universal.zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$out/MacSync-Lite-v0.1.1-universal.zip"
 mkdir "$scratch/dmg"
 ditto "$app" "$scratch/dmg/MacSync-Lite.app"
 ln -s /Applications "$scratch/dmg/Applications"
-hdiutil create -volname "MacSync-Lite" -srcfolder "$scratch/dmg" -format UDZO "$out/MacSync-Lite-v0.1.0-universal.dmg"
-hdiutil verify "$out/MacSync-Lite-v0.1.0-universal.dmg"
-(cd "$out" && shasum -a 256 MacSync-Lite-v0.1.0-universal.{zip,dmg} > SHA256SUMS)
+hdiutil create -volname "MacSync-Lite" -srcfolder "$scratch/dmg" -format UDZO "$out/MacSync-Lite-v0.1.1-universal.dmg"
+hdiutil verify "$out/MacSync-Lite-v0.1.1-universal.dmg"
+(cd "$out" && shasum -a 256 MacSync-Lite-v0.1.1-universal.{zip,dmg} > SHA256SUMS)
