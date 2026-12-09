@@ -1,0 +1,41 @@
+name: MacSync original read-only UI reference
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/original-ui-reference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Peppio1/MacSync-Public
+          ref: fb867dc6f723e93e8a9e88c654f306e6f05c274e
+          persist-credentials: false
+      - name: Prepare the original brand assets
+        run: |
+          python3 -m venv "$RUNNER_TEMP/macsync-packaging"
+          "$RUNNER_TEMP/macsync-packaging/bin/python" -m pip install --disable-pip-version-check -r Packaging/requirements-packaging.txt
+          bash Packaging/prepare-branding.sh "$RUNNER_TEMP/macsync-branding" "$RUNNER_TEMP/macsync-packaging/bin/python"
+      - name: Capture actual original SwiftUI views with original preview fixture
+        env:
+          MACSYNC_UI_PREVIEW_DIR: ${{ runner.temp }}/macsync-original-ui
+          MACSYNC_BRAND_PREVIEW_DIR: ${{ runner.temp }}/macsync-branding
+        run: swift test --filter 'MacSyncUIPreviewTests/testRenderProductionComponents'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacSync-original-UI-reference
+          path: |
+            ${{ runner.temp }}/macsync-original-ui/page-overview-light.png
+            ${{ runner.temp }}/macsync-original-ui/page-folders-light.png
+            ${{ runner.temp }}/macsync-original-ui/page-history-light.png
+            ${{ runner.temp }}/macsync-original-ui/page-settings-light.png
+            ${{ runner.temp }}/macsync-original-ui/page-schedule-light.png
+            ${{ runner.temp }}/macsync-original-ui/page-audit-light.png
+          if-no-files-found: error
+          retention-days: 7

@@ -8,6 +8,7 @@ on:
       - '.github/workflows/validate-lite.yml'
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
+      - '.github/workflows/original-ui-reference.yml'
   workflow_dispatch:
 permissions:
   contents: read

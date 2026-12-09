@@ -44,6 +44,7 @@ private final class Cancellation: @unchecked Sendable {
     @Published var paused=false
     @Published var previewOnly=false
     private var auditFailureDate:Date?
+    private var lastAuditAttempt:Date?
     var auditFailedToday:Bool {auditFailureDate.map{Calendar.current.isDateInToday($0)} ?? false}
     @Published var ready=false
     @Published var updateMode=false
@@ -70,6 +71,9 @@ private final class Cancellation: @unchecked Sendable {
                 lastCycle=history.first{$0.kind == "Sincronizzazione"}
                 lastSync=lastCycle?.finished
                 lastAudit=history.first{$0.kind == "Verifica archivio" && $0.level == "Completato"}?.finished
+                let latestAudit=history.first{$0.kind == "Verifica archivio"}
+                lastAuditAttempt=latestAudit?.finished
+                if latestAudit?.level=="Errore"{auditFailureDate=latestAudit?.finished}
             }
             if settings.calendarPlan == nil {
                 // Do not silently convert old minute schedules into unattended daily writes.
@@ -91,7 +95,7 @@ private final class Cancellation: @unchecked Sendable {
         settings.calendarPlan=value
     }
     private func refreshCalendar(now:Date) {
-        nextAudit=settings.auditEnabled ? plan.nextAudit(after:now,last:lastAudit):nil
+        nextAudit=settings.auditEnabled ? plan.nextAudit(after:now,last:lastAuditAttempt ?? lastAudit):nil
         nextSync=settings.syncEnabled ? plan.nextSync(after:now):nil
     }
     private func storeRecord(_ value:LiteCycleRecord) {
@@ -236,7 +240,8 @@ private final class Cancellation: @unchecked Sendable {
                 if !audit {self.lastCycle=record}
                 self.storeRecord(record)
                 if audit {
-                    self.nextAudit=self.settings.auditEnabled ? self.plan.nextAudit(after:now,last:self.lastAudit ?? now):nil
+                    self.lastAuditAttempt=now
+                    self.nextAudit=self.settings.auditEnabled ? self.plan.nextAudit(after:now,last:now):nil
                     // Preserve a synchronization waiting for today's audit.
                     if self.auditFailedToday,let next=self.nextSync,Calendar.current.isDate(next,inSameDayAs:now) {
                         self.nextSync=self.plan.nextSync(after:now)
@@ -351,9 +356,9 @@ private struct LiteFolderZone:View {
         .overlay(RoundedRectangle(cornerRadius:8).strokeBorder(targeted ? MacSyncColors.blue(scheme):MacSyncColors.line(scheme),lineWidth:1))
         .onDrop(of:[UTType.fileURL],isTargeted:$targeted){providers in
             guard providers.count==1,let provider=providers.first else{return false}
-            _=provider.loadObject(ofClass:URL.self){url,_ in
+            _=provider.loadObject(ofClass:NSURL.self){url,_ in
                 guard let url else{return}
-                DispatchQueue.main.async{drop(url)}
+                DispatchQueue.main.async{drop(url as URL)}
             }
             return true
         }
@@ -470,7 +475,7 @@ private struct LiteFolderZone:View {
                     metric("Saltati",c?.skipped,"forward.end")
                     metric("Cartelle",c?.directories,"folder.badge.plus")
                 }
-                Text("Seleziona un risultato per consultare i dettagli.").font(.caption).foregroundStyle(.secondary)
+                Text("Dettagli dei file: integrazione funzionale in preparazione.").font(.caption).foregroundStyle(.secondary)
                 Divider()
                 HStack(spacing:18){
                     dateMetric("Ultima verifica archivio",model.lastAudit)
