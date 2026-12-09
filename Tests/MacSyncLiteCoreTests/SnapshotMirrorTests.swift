@@ -120,6 +120,29 @@ final class SnapshotMirrorTests:XCTestCase {
             XCTAssertEqual(try e.scanSources([l.pair]).sourceTotals,ArchiveTotals(files:1,folders:1,bytes:6))
         }
     }
+    func testConfirmedFileHistoryAndPagination()throws {
+        try lab{l in
+            try write("a","album/a.jpg",l.source)
+            try write("old","obsolete.jpg",l.target)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            let cycle=UUID()
+            let delta=try e.synchronize([l.pair],mirrorEnabled:true,cycle:cycle)
+            XCTAssertEqual(delta.newFiles,1)
+            let first=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.new,limit:1)
+            XCTAssertEqual(first.count,1)
+            let second=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.new,offset:1,limit:1)
+            XCTAssertEqual(second.first?.path,"album/a.jpg")
+            XCTAssertEqual(second.first?.destinationURL,l.target.appendingPathComponent("album/a.jpg"))
+            XCTAssertEqual(try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.deleted).first?.path,"obsolete.jpg")
+            try write("updated","album/a.jpg",l.source)
+            let next=UUID()
+            _=try e.synchronize([l.pair],mirrorEnabled:true,cycle:next,retainedCycles:[cycle])
+            XCTAssertEqual(try LiteFileHistory.events(stateDirectory:l.state,cycle:next,kind:.updated).first?.bytes,7)
+            XCTAssertEqual(try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.new).count,2)
+            XCTAssertNotNil(try LiteFileHistory.expectedDestination(stateDirectory:l.state,pair:l.pair))
+        }
+    }
     func testPersistentDeltaWithoutDestinationScan()throws {
         try lab{try persistentScenario($0,transfer:.native)}
     }

@@ -15,6 +15,7 @@ private struct Settings: Codable, Equatable {
     var calendarPlan:LiteCalendarPlan?
     var backgroundAtLogin:Bool?
     var reconnectSMB:Bool?
+    var expectedDestinations:[String:DirectoryBinding]?
 }
 private final class Cancellation: @unchecked Sendable {
     private let lock=NSLock()
@@ -29,6 +30,7 @@ private final class Cancellation: @unchecked Sendable {
             save()
             if settings.pairs != oldValue.pairs && !previewOnly {
                 archive=LiteArchiveSummary(pairs:settings.pairs);saveArchive()
+                sourceHealth=[:];destinationHealth=[:];lastProbe=nil
             }
             if settings.calendarPlan != oldValue.calendarPlan || settings.auditEnabled != oldValue.auditEnabled || settings.syncEnabled != oldValue.syncEnabled {
                 refreshCalendar(now:Date())
@@ -49,6 +51,14 @@ private final class Cancellation: @unchecked Sendable {
     @Published var records:[LiteCycleRecord]=[]
     @Published var paused=false
     @Published var previewOnly=false
+    @Published var sourceHealth:[UUID:FolderHealth]=[:]
+    @Published var destinationHealth:[UUID:FolderHealth]=[:]
+    @Published var connecting=false
+    private var lastProbe:Date?
+    private var probeInFlight=false
+    private var quitPending=false
+    private var startupHandled=false
+    static weak var current:Model?
     private var auditFailureDate:Date?
     private var lastAuditAttempt:Date?
     var auditFailedToday:Bool {auditFailureDate.map{Calendar.current.isDateInToday($0)} ?? false}
@@ -63,6 +73,7 @@ private final class Cancellation: @unchecked Sendable {
     init(previewOnly:Bool=false) {
         self.previewOnly=previewOnly
         if previewOnly {ready=true;return}
+        Self.current=self
         do {
             try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             appLock=try ExclusiveArchiveLock(url:state.appendingPathComponent("application.lock"))
@@ -93,6 +104,7 @@ private final class Cancellation: @unchecked Sendable {
             }
             let now=Date()
             refreshCalendar(now:now)
+            refreshHealth(force:true)
             timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
                 Task { @MainActor in self?.tick() }
             }
@@ -182,8 +194,22 @@ private final class Cancellation: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath:url.path,isDirectory:&directory),directory.boolValue else {
             status="Selezionare una cartella disponibile.";return
         }
+        // Capture the real destination identity while the selected volume is available.
+        if !source {
+            let path=url.resolvingSymlinksInPath().path
+            guard let binding=try? DirectoryBinding.read(URL(fileURLWithPath:path)),
+                  !binding.volume.isNetworkVolume || (binding.volume.fileSystem=="smbfs" && binding.volume.isStrongIdentity) else{
+                status="Destinazione non identificabile.";return
+            }
+            if path.hasPrefix("/Volumes/"),!binding.volume.isNetworkVolume,binding.volume.mountPath=="/" {
+                status="La condivisione non è montata.";return
+            }
+            var expected=settings.expectedDestinations ?? [:]
+            expected[path]=binding;settings.expectedDestinations=expected
+        }
         // Changing a root creates a new mapping, never silently reuses its snapshot.
         let old=settings.pairs[i]
+        settings.mirror=false;settings.syncEnabled=false;settings.auditEnabled=false
         settings.pairs[i]=MirrorPair(source:source ? url.resolvingSymlinksInPath().path:old.source,
                                      destination:source ? old.destination:url.resolvingSymlinksInPath().path)
         // New roots require explicit review before any unattended destructive action.
@@ -205,8 +231,48 @@ private final class Cancellation: @unchecked Sendable {
         settings.mirror=false;settings.syncEnabled=false;settings.auditEnabled=false
     }
     func togglePause(){paused.toggle()}
+    var supportDirectory:URL {state}
+    func requestTermination()->NSApplication.TerminateReply {
+        if busy {quitPending=true;stop();return .terminateLater}
+        return .terminateNow
+    }
+    func applyStartupWindowPreference(){
+        guard !previewOnly,!startupHandled else{return}
+        startupHandled=true
+        if settings.backgroundAtLogin == true {
+            DispatchQueue.main.async{NSApp.windows.filter{$0.title=="MacSync-Lite"}.forEach{$0.orderOut(nil)}}
+        }
+    }
+    func refreshHealth(force:Bool=false){
+        guard ready,!previewOnly,!busy,!updateMode,!probeInFlight else{return}
+        let now=Date()
+        if !force,let lastProbe,now.timeIntervalSince(lastProbe)<30{return}
+        lastProbe=now;probeInFlight=true
+        let cfg=settings,directory=state
+        connecting=cfg.reconnectSMB==true
+        DispatchQueue.global(qos:.utility).async {
+            let outcome=LiteMountRecovery.inspect(pairs:cfg.pairs,expected:cfg.expectedDestinations ?? [:],directory:directory,remount:cfg.reconnectSMB==true)
+            DispatchQueue.main.async {
+                self.probeInFlight=false;self.connecting=false
+                guard self.settings.pairs==cfg.pairs else{self.lastProbe=nil;return}
+                let prior=self.destinationHealth
+                self.sourceHealth=outcome.sources;self.destinationHealth=outcome.targets
+                for pair in cfg.pairs {
+                    if let health=outcome.targets[pair.id],prior[pair.id] != health,
+                       prior[pair.id] != nil || health != .ready {
+                        let stamp=Date()
+                        self.storeRecord(LiteCycleRecord(kind:"Connessione",started:stamp,finished:stamp,level:health.isReady ? "Completato":"Avviso",message:URL(fileURLWithPath:pair.destination).lastPathComponent+" — "+health.description,counts:nil))
+                    }
+                }
+            }
+        }
+    }
+    private var configuredReady:Bool {
+        !settings.pairs.isEmpty && settings.pairs.allSatisfy{sourceHealth[$0.id] == .ready && destinationHealth[$0.id] == .ready}
+    }
     private func tick(){
-        guard ready,!busy,!paused,!updateMode else{return}
+        refreshHealth()
+        guard ready,!busy,!paused,!updateMode,!probeInFlight,configuredReady else{return}
         let now=Date(),calendar=Calendar.current
         if let due=nextAudit,due<=now {
             nextAudit=plan.nextAudit(after:now,last:now)
@@ -222,10 +288,11 @@ private final class Cancellation: @unchecked Sendable {
     }
     func start(audit:Bool,sourceOnly:Bool=false,destinationOnly:Bool=false){
         let scheduledAudit=audit && !sourceOnly && !destinationOnly
-        guard ready,!busy,!updateMode,!settings.pairs.isEmpty,settings.pairs.allSatisfy({!$0.source.isEmpty && (sourceOnly || !$0.destination.isEmpty)}) else{
+        guard ready,!busy,!updateMode,!probeInFlight,!settings.pairs.isEmpty,settings.pairs.allSatisfy({!$0.source.isEmpty && (sourceOnly || !$0.destination.isEmpty)}) else{
             if !busy {status=sourceOnly ? "Configurare tutte le sorgenti.":"Configurare entrambe le cartelle di ogni coppia."};return
         }
-        let cfg=settings, directory=state, flag=Cancellation()
+        let cfg=settings, directory=state, flag=Cancellation(),cycle=UUID()
+        let retained=records.map(\.id)
         let began=Date()
         let kind=sourceOnly ? "Scansione sorgente":destinationOnly ? "Scansione destinazione":audit ? "Scansioni archivio":"Sincronizzazione"
         cancel=flag;busy=true;operationStarted=began;progress=LiteProgress(phase:kind,scanning:audit)
@@ -233,6 +300,7 @@ private final class Cancellation: @unchecked Sendable {
         DispatchQueue.global(qos:.utility).async {
             let outcome:Result<MirrorResult,Error>
             do {
+                if !sourceOnly {try LiteMountRecovery.requireExpectedDestinations(pairs:cfg.pairs,expected:cfg.expectedDestinations ?? [:],directory:directory)}
                 let engine=try MirrorEngine(stateDirectory:directory)
                 let observe:(LiteProgress)->Void={event in
                     DispatchQueue.main.async {
@@ -244,7 +312,7 @@ private final class Cancellation: @unchecked Sendable {
                 if sourceOnly {value=try engine.scanSources(cfg.pairs,cancelled:flag.isCancelled,onProgress:observe)}
                 else if destinationOnly {value=try engine.scanDestinations(cfg.pairs,cancelled:flag.isCancelled,onProgress:observe)}
                 else if audit {value=try engine.verifyArchive(cfg.pairs,cancelled:flag.isCancelled,onProgress:observe)}
-                else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,cancelled:flag.isCancelled,onProgress:observe)}
+                else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
             DispatchQueue.main.async {
@@ -274,9 +342,9 @@ private final class Cancellation: @unchecked Sendable {
                 let record:LiteCycleRecord
                 switch outcome {
                 case .success(let value):
-                    record=LiteCycleRecord(kind:kind,started:began,finished:now,level:value.skippedUnstable>0 ? "Avviso":"Completato",message:self.status,counts:LiteCounts(value))
+                    record=LiteCycleRecord(id:cycle,kind:kind,started:began,finished:now,level:value.skippedUnstable>0 ? "Avviso":"Completato",message:self.status,counts:LiteCounts(value))
                 case .failure:
-                    record=LiteCycleRecord(kind:kind,started:began,finished:now,level:"Errore",message:self.status,counts:nil)
+                    record=LiteCycleRecord(id:cycle,kind:kind,started:began,finished:now,level:"Errore",message:self.status,counts:nil)
                 }
                 if !audit {self.lastCycle=record}
                 self.storeRecord(record)
@@ -288,6 +356,8 @@ private final class Cancellation: @unchecked Sendable {
                         self.nextSync=self.plan.nextSync(after:now)
                     }
                 } else if !audit,let next=self.nextSync,next<=now {self.nextSync=self.plan.nextSync(after:now)}
+                if self.quitPending {self.quitPending=false;NSApp.reply(toApplicationShouldTerminate:true)}
+                else {self.refreshHealth(force:true)}
             }
         }
     }
@@ -446,7 +516,7 @@ private struct LiteFolderZone:View {
     @State private var confirmMirror=false
     @State private var confirmRename=false
     @State private var remove:MirrorPair?
-    @State private var selectedMetric:String?
+    @State private var selectedMetric:LiteDetailRequest?
     @State private var query=""
     @State private var filter="Tutti"
     @State private var operation="Tutte"
@@ -455,7 +525,7 @@ private struct LiteFolderZone:View {
     @State private var confirmation:LiteConfirmation?
     @Environment(\.colorScheme) private var scheme
     private var version:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.1.0"}
-    private var locked:Bool{model.busy || !model.ready || model.updateMode}
+    private var locked:Bool{model.busy || !model.ready || model.updateMode || model.connecting}
     init(model:Model,updates:SoftwareUpdateController,login:LaunchAtLoginController,updatesConfigured:Bool,initialPage:LitePage = .overview){
         self.model=model;self.updates=updates;self.login=login;self.updatesConfigured=updatesConfigured;_page=State(initialValue:initialPage)
     }
@@ -489,12 +559,8 @@ private struct LiteFolderZone:View {
         .sheet(item:$confirmation){item in
             LiteConfirmationView(item:item,cancel:{confirmation=nil},accept:{confirmation=nil;item.action()})
         }
-        .sheet(isPresented:Binding(get:{selectedMetric != nil},set:{if !$0{selectedMetric=nil}})){
-            VStack(alignment:.leading,spacing:16){
-                Text(selectedMetric ?? "Dettagli").font(.title2.bold())
-                Text("Il riepilogo è disponibile. La registrazione dei percorsi di ogni singola operazione sarà integrata nel prossimo blocco funzionale; non vengono inventati elenchi di file.")
-                HStack{Spacer();Button("Chiudi"){selectedMetric=nil}}
-            }.padding(24).frame(width:520)
+        .sheet(item:$selectedMetric){request in
+            LiteDetailView(request:request,directory:model.supportDirectory,close:{selectedMetric=nil})
         }
         .alert("Esportazione",isPresented:Binding(get:{exportError != nil},set:{if !$0{exportError=nil}})){
             Button("OK"){exportError=nil}
@@ -570,6 +636,7 @@ private struct LiteFolderZone:View {
                         HStack{
                             Text(pair.source.isEmpty ? "Nuova coppia":URL(fileURLWithPath:pair.source).lastPathComponent).font(.subheadline.weight(.semibold))
                             Spacer()
+                            healthLabel(pair)
                             Button{remove=pair}label:{Image(systemName:"minus.circle").foregroundStyle(MacSyncColors.red(scheme))}.buttonStyle(.plain).help("Rimuovi coppia")
                         }
                         HStack(spacing:8){
@@ -587,6 +654,14 @@ private struct LiteFolderZone:View {
                 }
             }
         }
+    }
+    private func healthLabel(_ pair:MirrorPair)->some View {
+        let s=model.sourceHealth[pair.id],t=model.destinationHealth[pair.id]
+        let good=s == .ready && t == .ready
+        let label=good ? "Collegata":model.connecting ? "Riconnessione…":(t?.description ?? "Da controllare")
+        return Label(label,systemImage:good ? "checkmark.circle":model.connecting ? "arrow.triangle.2.circlepath":"exclamationmark.circle")
+            .font(.caption2.weight(.medium)).foregroundStyle(good ? MacSyncColors.green(scheme):MacSyncColors.orange(scheme))
+            .help("Sorgente: "+(s?.description ?? "Da controllare")+" — Destinazione: "+(t?.description ?? "Da controllare"))
     }
     private var operationPanel:some View {
         HStack(alignment:.center,spacing:10){
@@ -680,7 +755,7 @@ private struct LiteFolderZone:View {
         confirmation=LiteConfirmation(title:"Rimuovere il percorso?",message:"Verrà rimossa soltanto la configurazione della "+(source ? "sorgente":"destinazione")+". Nessun file o cartella sarà eliminato. Le pianificazioni e il mirroring saranno disabilitati finché non riconfiguri e scansioni l’archivio.",icon:"trash",button:"Rimuovi percorso",destructive:true,action:{model.clearFolder(pair.id,source:source)})
     }
     private func metric(_ label:String,_ count:Int?,_ symbol:String,_ tint:Color)->some View {
-        Button{selectedMetric=label}label:{
+        Button{if let cycle=model.lastCycle,let kind=LiteFileEvent.Kind.allCases.first(where:{$0.title==label}){selectedMetric=LiteDetailRequest(cycle:cycle,kind:kind)}}label:{
             HStack(spacing:7){
                 Image(systemName:symbol).font(.system(size:22,weight:.medium)).foregroundStyle(tint)
                 VStack(alignment:.leading,spacing:2){
@@ -692,7 +767,7 @@ private struct LiteFolderZone:View {
             }.padding(8).frame(maxWidth:.infinity,alignment:.leading)
                 .background(tint.opacity(scheme == .dark ? 0.12:0.055),in:RoundedRectangle(cornerRadius:9))
                 .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(tint.opacity(0.22),lineWidth:1))
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).disabled(model.lastCycle==nil)
     }
     private func statusLabel(_ label:String)->some View {
         let color:Color=label=="Completato" ? MacSyncColors.green(scheme):label=="Errore" ? MacSyncColors.red(scheme):MacSyncColors.orange(scheme)
@@ -733,9 +808,10 @@ private struct LiteFolderZone:View {
                 Text(login.statusMessage).font(.caption).foregroundStyle(.secondary)
                 Button("Apri Elementi login in Impostazioni di Sistema"){login.openSystemSettings()}
                 Divider()
-                Toggle("Avvia in background",isOn:.constant(false)).disabled(true)
-                Toggle("Ricollega automaticamente destinazioni SMB",isOn:.constant(false)).disabled(true)
-                Text("Avvio nascosto e rimontaggio SMB: da integrare e collaudare prima della release.").font(.caption).foregroundStyle(.secondary)
+                Toggle("Avvia in background",isOn:Binding(get:{model.settings.backgroundAtLogin ?? false},set:{model.settings.backgroundAtLogin=$0})).disabled(locked)
+                Toggle("Ricollega automaticamente destinazioni SMB",isOn:Binding(get:{model.settings.reconnectSMB ?? false},set:{model.settings.reconnectSMB=$0;model.refreshHealth(force:true)})).disabled(locked)
+                Text("Usa le credenziali autorizzate da macOS. Se VPN o Portachiavi non sono disponibili, attende e riprova. Non accetta un volume diverso.").font(.caption).foregroundStyle(.secondary)
+                Button("Controlla connessioni"){model.refreshHealth(force:true)}.disabled(locked)
             }
             HStack(alignment:.top,spacing:12){
                 LitePanel("Sicurezza",icon:"checkmark.shield"){
@@ -785,7 +861,7 @@ private struct LiteFolderZone:View {
                 HStack{
                     Picker("Periodo",selection:$period){Text("Ultimi 7 giorni").tag(7);Text("Ultimi 30 giorni").tag(30);Text("Tutti").tag(0)}.labelsHidden()
                     Picker("Esito",selection:$filter){ForEach(["Tutti","Completato","Avviso","Errore"],id:\.self){Text($0).tag($0)}}.labelsHidden()
-                    Picker("Operazione",selection:$operation){ForEach(["Tutte","Sincronizzazione","Scansioni archivio","Scansione sorgente","Scansione destinazione","Verifica archivio"],id:\.self){Text($0).tag($0)}}.labelsHidden()
+                    Picker("Operazione",selection:$operation){ForEach(["Tutte","Sincronizzazione","Scansioni archivio","Scansione sorgente","Scansione destinazione","Verifica archivio","Connessione"],id:\.self){Text($0).tag($0)}}.labelsHidden()
                     TextField("Cerca…",text:$query).textFieldStyle(.roundedBorder)
                     Menu{Button("Esporta TXT…"){export(csv:false)};Button("Esporta CSV…"){export(csv:true)}}label:{Label("Esporta log…",systemImage:"square.and.arrow.up")}
                 }
@@ -798,6 +874,7 @@ private struct LiteFolderZone:View {
                         statusLabel(r.level).frame(width:90,alignment:.leading)
                         VStack(alignment:.leading,spacing:4){Text(r.kind).fontWeight(.semibold);Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled);if let c=r.counts,r.kind=="Sincronizzazione"{Text("\(c.copied) copie · \(c.directories) cartelle · \(c.deleted) eliminati · \(c.renamed) rettificati · \(c.skipped) saltati").font(.caption)}}
                         Spacer()
+                        if r.kind=="Sincronizzazione" {Button("Dettagli…"){selectedMetric=LiteDetailRequest(cycle:r,kind:.new)}.controlSize(.small)}
                     }
                     Divider()
                 }
@@ -836,38 +913,147 @@ private struct LiteFolderZone:View {
         }.padding(14).frame(width:480).background(MacSyncColors.canvas(scheme))
     }
 }
-@main @MainActor struct LiteApp:App {
-    @StateObject private var model=Model()
-    @StateObject private var updates=SoftwareUpdateController()
-    @StateObject private var login=LaunchAtLoginController()
-    private var updatesConfigured:Bool { Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true }
-    var body:some Scene {
-        WindowGroup("MacSync-Lite"){
-            Dashboard(model:model,updates:updates,login:login,updatesConfigured:updatesConfigured)
-            .task {
-                updates.onPrepareSignedUpdate={release in
-                    model.prepareUpdate(release)
-                    if model.updateMode {updates.stop()}
+
+private struct LiteDetailRequest:Identifiable {
+    let cycle:LiteCycleRecord
+    let kind:LiteFileEvent.Kind
+    var id:UUID {cycle.id}
+}
+@MainActor private struct LiteDetailView:View {
+    let request:LiteDetailRequest
+    let directory:URL
+    let close:()->Void
+    @State private var category:LiteFileEvent.Kind
+    @State private var query=""
+    @State private var offset=0
+    @State private var rows:[LiteFileEvent]=[]
+    @State private var more=false
+    @State private var loading=false
+    @State private var error:String?
+    @Environment(\.colorScheme) private var scheme
+    init(request:LiteDetailRequest,directory:URL,close:@escaping()->Void){
+        self.request=request;self.directory=directory;self.close=close;_category=State(initialValue:request.kind)
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:10){
+            LitePanel("Dettagli sincronizzazione",icon:"doc.text"){
+                Text(liteDate(request.cycle.finished)+" · "+request.cycle.level).font(.caption).foregroundStyle(.secondary)
+                Picker("Operazione",selection:$category){ForEach(LiteFileEvent.Kind.allCases,id:\.self){Text($0.title).tag($0)}}.pickerStyle(.segmented)
+                HStack{
+                    TextField("Cerca percorso…",text:$query).textFieldStyle(.roundedBorder)
+                    if loading{ProgressView().controlSize(.small)}
+                    Text("Pagina \(offset/100+1)").font(.caption)
                 }
-                if updatesConfigured {updates.start()}
+                Divider()
+                if let error{Text(error).foregroundStyle(MacSyncColors.red(scheme)).font(.caption)}
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:8){
+                        if rows.isEmpty && !loading {Text("Nessuna voce registrata per questa categoria. I cicli delle versioni precedenti non contengono i dettagli.").foregroundStyle(.secondary)}
+                        ForEach(rows){item in
+                            VStack(alignment:.leading,spacing:5){
+                                Label(item.path.isEmpty ? "Errore del ciclo":item.path,systemImage:item.kind == .deleted ? "trash":"doc").font(.subheadline.weight(.semibold)).textSelection(.enabled)
+                                if let renamed=item.renamedPath{Text("→ "+renamed).font(.caption)}
+                                if !item.message.isEmpty{Text(item.message).font(.caption).foregroundStyle(.secondary)}
+                                if !item.sourceRoot.isEmpty{Text("Sorgente: "+item.sourceRoot).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)}
+                                if !item.destinationRoot.isEmpty{Text("Destinazione: "+item.destinationRoot).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)}
+                                HStack{
+                                    Menu("Sorgente"){Button("Mostra nel Finder"){open(item.sourceURL,finder:true)};Button("Apri con app predefinita"){open(item.sourceURL,finder:false)}}.disabled(item.sourceURL==nil)
+                                    Menu("Destinazione"){Button("Mostra nel Finder"){open(item.destinationURL,finder:true)};Button("Apri con app predefinita"){open(item.destinationURL,finder:false)}}.disabled(item.destinationURL==nil || item.kind == .deleted)
+                                    Spacer()
+                                    if let bytes=item.bytes{Text(ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)).font(.caption)}
+                                }.controlSize(.small)
+                            }.padding(9).frame(maxWidth:.infinity,alignment:.leading).background(MacSyncColors.inset(scheme),in:RoundedRectangle(cornerRadius:8))
+                        }
+                    }
+                }.frame(minHeight:280,maxHeight:410)
+                HStack{
+                    Button("Precedente"){offset=max(0,offset-100)}.disabled(offset==0 || loading)
+                    Button("Successiva"){offset+=100}.disabled(!more || loading)
+                    Spacer()
+                    Button("Chiudi",action:close).keyboardShortcut(.cancelAction)
+                }
+            }
+        }.padding(14).frame(width:760).background(MacSyncColors.canvas(scheme))
+        .onChange(of:category){_ in offset=0}
+        .onChange(of:query){_ in offset=0}
+        .task(id:category.rawValue+"|"+query+"|"+String(offset)){
+            let c=category,q=query,o=offset,d=directory,id=request.cycle.id
+            loading=true;error=nil
+            let result=await Task.detached(priority:.utility){Result{try LiteFileHistory.events(stateDirectory:d,cycle:id,kind:c,query:q,offset:o,limit:101)}}.value
+            guard !Task.isCancelled else{return}
+            loading=false
+            switch result{case .success(let items):rows=Array(items.prefix(100));more=items.count>100
+            case .failure(let issue):rows=[];more=false;error=issue.localizedDescription}
+        }
+    }
+    private func open(_ url:URL?,finder:Bool){
+        guard let url else{return}
+        DispatchQueue.global(qos:.utility).async {
+            let exists=FileManager.default.fileExists(atPath:url.path)
+            DispatchQueue.main.async {
+                guard exists else{error="Il percorso non è più disponibile.";return}
+                if finder{NSWorkspace.shared.activateFileViewerSelecting([url])}
+                else if !NSWorkspace.shared.open(url){error="Impossibile aprire il file."}
             }
         }
-        .defaultSize(width:1180,height:820)
-        .commands {
-            CommandGroup(after:.appInfo){
-                Button("Verifica aggiornamenti…"){updates.check()}.disabled(!updatesConfigured || model.busy || model.updateMode || updates.checking)
-            }
+    }
+}
+@MainActor private final class LiteTerminationDelegate:NSObject,NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool{false}
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply{Model.current?.requestTermination() ?? .terminateNow}
+}
+@MainActor private final class LiteRuntime:ObservableObject {
+    let model=Model()
+    let updates=SoftwareUpdateController()
+    let login=LaunchAtLoginController()
+    var updatesConfigured:Bool {Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true}
+    init(){
+        updates.onPrepareSignedUpdate={[weak self] release in
+            guard let self else{return}
+            self.model.prepareUpdate(release)
+            if self.model.updateMode{self.updates.stop()}
         }
-        MenuBarExtra("MacSync-Lite",systemImage:"arrow.triangle.2.circlepath"){
-            Text(model.status)
-            Button("Scansioni archivio…"){
-                let alert=NSAlert();alert.messageText="Scansionare sorgenti e destinazioni?";alert.informativeText="Nessun file verrà modificato; verranno aggiornati lo snapshot e i conteggi.";alert.addButton(withTitle:"Avvia scansioni");alert.addButton(withTitle:"Annulla");if alert.runModal() == .alertFirstButtonReturn {model.start(audit:true)}
-            }.disabled(model.busy || !model.ready)
-            Button("Sincronizza ora"){model.start(audit:false)}.disabled(model.busy || !model.ready)
+        if updatesConfigured {updates.start()}
+    }
+}
+@MainActor private struct LiteStatusMenu:View {
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var model:Model
+    @ObservedObject var updates:SoftwareUpdateController
+    let updatesConfigured:Bool
+    var body:some View {
+        VStack(alignment:.leading,spacing:8){
+            Text("MacSync-Lite").font(.headline)
+            Text(model.status).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            Button("Apri configurazione…"){
+                openWindow(id:"configuration")
+                NSApp.activate(ignoringOtherApps:true)
+                if let window=NSApp.windows.first(where:{$0.title=="MacSync-Lite"}){window.deminiaturize(nil);window.makeKeyAndOrderFront(nil)}
+            }
+            Button("Sincronizza ora"){model.start(audit:false)}.disabled(model.busy || !model.ready || model.connecting)
+            Button(model.paused ? "Riprendi pianificazioni":"Sospendi pianificazioni"){model.togglePause()}
+            Button("Controlla connessioni"){model.refreshHealth(force:true)}.disabled(model.busy)
             if model.busy {Button("Interrompi"){model.stop()}}
             Divider()
             Button("Verifica aggiornamenti…"){updates.check()}.disabled(!updatesConfigured || model.busy || model.updateMode || updates.checking)
-            Button("Esci"){NSApplication.shared.terminate(nil)}.disabled(model.busy)
-        }
+            Button("Esci"){NSApp.terminate(nil)}
+        }.padding(12).frame(width:260)
+    }
+}
+@main @MainActor struct LiteApp:App {
+    @NSApplicationDelegateAdaptor(LiteTerminationDelegate.self) private var delegate
+    @StateObject private var runtime=LiteRuntime()
+    var body:some Scene {
+        Window("MacSync-Lite",id:"configuration"){
+            Dashboard(model:runtime.model,updates:runtime.updates,login:runtime.login,updatesConfigured:runtime.updatesConfigured)
+                .task{runtime.model.applyStartupWindowPreference()}
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)){_ in runtime.model.refreshHealth(force:true)}
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didMountNotification)){_ in runtime.model.refreshHealth(force:true)}
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didUnmountNotification)){_ in runtime.model.refreshHealth(force:true)}
+        }.defaultSize(width:1180,height:820)
+        MenuBarExtra{
+            LiteStatusMenu(model:runtime.model,updates:runtime.updates,updatesConfigured:runtime.updatesConfigured)
+        }label:{Label("MacSync-Lite",systemImage:"arrow.triangle.2.circlepath")}
+        .menuBarExtraStyle(.window)
     }
 }

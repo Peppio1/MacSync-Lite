@@ -172,7 +172,7 @@ public final class MirrorEngine {
 
     /// Build a complete local rename plan first. No suffix invention, no
     /// overwrite, no rename on the server. Deepest paths first.
-    private func rectify(_ items:[String:FileStamp],pair:BoundPair,cancelled:()->Bool)throws->Int {
+    private func rectify(_ items:[String:FileStamp],pair:BoundPair,cancelled:()->Bool,cycle:UUID?)throws->Int {
         var names:[String:Set<String>]=[:]
         var moves:[(String,String,FileStamp)]=[]
         for (path,stamp) in items {
@@ -207,6 +207,14 @@ public final class MirrorEngine {
             }
             let final=try FileStamp(rawStat(parent.url.appendingPathComponent(new)))
             guard final.sameObject(original) else { throw MountedCopyError.sourceChanging }
+            if let cycle {
+                // Ancestor folders may be rectified later; compute their final names too.
+                let finalPath=path.split(separator:"/").map{part in
+                    let name=String(part)
+                    return WindowsPathSafety.validComponent(name) ? name:(NameRectification.proposedName(name) ?? name)
+                }.joined(separator:"/")
+                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.renamed,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,renamedPath:finalPath,message:"Rettifica nome sulla sorgente"))
+            }
         }
         return moves.count
     }
@@ -223,12 +231,12 @@ public final class MirrorEngine {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
         return x==y ? a<b : x<y
     }
-    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,onProgress:(LiteProgress)->Void)throws->Plan {
+    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,onProgress:(LiteProgress)->Void,cycle:UUID?)throws->Plan {
         guard let saved=try read(config,pair),!saved.dirty else {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
         var source=try scan(pair,.source,cancelled,onScan,onProgress)
-        let renamed=rectifyNames ? try rectify(source,pair:pair,cancelled:cancelled) : 0
+        let renamed=rectifyNames ? try rectify(source,pair:pair,cancelled:cancelled,cycle:cycle) : 0
         result.renamed+=renamed
         if renamed>0 { source=try scan(pair,.source,cancelled,onScan,onProgress) }
         try validPaths(source)
@@ -250,7 +258,10 @@ public final class MirrorEngine {
             if item.kind == .directory {
                 if target[path]==nil { dirs.append(path) }
             } else if target[path]?.sourceProof != item {
-                if now-item.stableSince<age { result.skippedUnstable+=1 }
+                if now-item.stableSince<age {
+                    result.skippedUnstable+=1
+                    if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:item.size,message:"File in modifica; rimandato"))}
+                }
                 else { copies.append(path) }
             }
         }
@@ -429,12 +440,24 @@ public final class MirrorEngine {
     }
     /// One-way incremental mirror. No recursive destination enumeration:
     /// only source scans and exact checks on parents/paths being mutated.
-    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
+    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in},cycle:UUID?=nil,retainedCycles:[UUID]?=nil)throws->MirrorResult {
         try acquire();defer{operation.unlock()}
+        if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
         var result=MirrorResult()
         var plans:[Plan]=[]
-        for (config,pair) in try pairs(configuration) {
-            plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress))
+        var activePath="",activeSource="",activeTarget=""
+        do {
+            for (config,pair) in try pairs(configuration) {
+                activeSource=pair.source.path;activeTarget=pair.target.path
+                plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress,cycle:cycle))
+            }
+        } catch {
+            if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:activeSource,destinationRoot:activeTarget,message:error.localizedDescription))}
+            throw error
+        }
+        func event(_ kind:LiteFileEvent.Kind,_ plan:Plan,_ path:String,bytes:Int64?=nil,message:String="")->LiteFileEvent? {
+            guard let cycle else{return nil}
+            return LiteFileEvent(cycle:cycle,kind:kind,path:path,sourceRoot:plan.pair.source.path,destinationRoot:plan.pair.target.path,bytes:bytes,message:message)
         }
         // Persist intent for exactly one operation. Completion updates the
         // corresponding row and clears the intent in a single transaction.
@@ -460,19 +483,21 @@ public final class MirrorEngine {
                 var plan=plans[index]
                 for path in plan.directories {
                     phase="creazione cartella"
+                    activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Creazione cartelle",plan.pair.source.lastPathComponent+"/"+path)
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let created=try createDirectory(path,plan:plan,cancelled:cancelled)
-                    try db.complete(plan.config.id,path:path,entry:created)
+                    try db.complete(plan.config.id,path:path,entry:created,event:event(.new,plan,path,message:"Cartella creata"))
                     plan.target[path]=created
                     result.createdDirectories+=1;result.destinationEntries+=1;completed+=1
                 }
                 for path in plan.copies {
                     phase="trasferimento file"
+                    activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
                     try check(plan.pair,cancelled);try begin(plan.config.id)
                     let copied=try copy(path,plan:plan,cancelled:cancelled)
-                    try db.complete(plan.config.id,path:path,entry:copied)
+                    try db.complete(plan.config.id,path:path,entry:copied,event:event(plan.target[path]==nil ? .new:.updated,plan,path,bytes:copied.target.size))
                     if plan.target[path]==nil { result.destinationEntries+=1;result.newFiles+=1 }
                     else {result.updatedFiles+=1}
                     plan.target[path]=copied
@@ -485,20 +510,23 @@ public final class MirrorEngine {
                 for plan in plans {
                     for path in plan.deletes {
                         phase="cancellazione"
+                        activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                         report("Cancellazioni",plan.pair.target.lastPathComponent+"/"+path)
                         try check(plan.pair,cancelled);try begin(plan.config.id)
                         try delete(path,plan:plan,cancelled:cancelled)
-                        try db.complete(plan.config.id,path:path,entry:nil);result.deleted+=1;result.destinationEntries-=1;completed+=1
+                        try db.complete(plan.config.id,path:path,entry:nil,event:event(.deleted,plan,path,message:plan.target[path]?.target.kind == .directory ? "Cartella eliminata":"File eliminato"));result.deleted+=1;result.destinationEntries-=1;completed+=1
                     }
                 }
             }
             phase="verifica finale"
+            activePath="";activeSource="";activeTarget=""
             report("Controlli finali","",force:true)
             for plan in plans { try check(plan.pair,cancelled) }
             for plan in plans {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
             }
         } catch {
+            if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:activePath,sourceRoot:activeSource,destinationRoot:activeTarget,message:phase+": "+error.localizedDescription))}
             // Already committed rows remain recorded. Only an operation
             // whose completion was not committed leaves its pair dirty.
             for plan in plans { try? db.log(plan.config.id,"interruzione","Fase: "+phase+"; verificare eventuale snapshot non confermato") }

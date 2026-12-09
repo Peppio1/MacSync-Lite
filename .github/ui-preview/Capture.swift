@@ -20,6 +20,9 @@
             MirrorPair(source:"/Users/demo/Pictures/Foto_da_editare",destination:"/Volumes/Condivisione_Foto/Foto_da_editare"),
             MirrorPair(source:"/Users/demo/Pictures/Foto_caricate",destination:"/Volumes/Condivisione_Foto/Foto_caricate")
         ]
+        model.sourceHealth=Dictionary(uniqueKeysWithValues:model.settings.pairs.map{($0.id,.ready)})
+        model.destinationHealth=Dictionary(uniqueKeysWithValues:model.settings.pairs.map{($0.id,.ready)})
+        model.settings.backgroundAtLogin=true;model.settings.reconnectSMB=true
         model.settings.calendarPlan=LiteCalendarPlan()
         model.settings.auditEnabled=true
         model.settings.syncEnabled=true

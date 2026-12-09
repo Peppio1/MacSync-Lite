@@ -10,20 +10,23 @@ struct SavedPair {
 final class SnapshotDatabase {
     private var db:OpaquePointer?
     private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
-    init(_ url:URL) throws {
+    init(_ url:URL,readOnly:Bool=false) throws {
         var handle:OpaquePointer?
-        guard sqlite3_open_v2(url.path,&handle,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_FULLMUTEX,nil)==SQLITE_OK,
+        guard sqlite3_open_v2(url.path,&handle,(readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE)|SQLITE_OPEN_FULLMUTEX,nil)==SQLITE_OK,
               let handle else {
             if let handle { sqlite3_close(handle) }
             throw JournalError.database("Apertura snapshot SQLite fallita")
         }
         db=handle
         do {
+            if readOnly {try exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON;");return}
             try exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             try exec("""
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
+                CREATE INDEX IF NOT EXISTS lite_event_cycle_kind ON lite_event(cycle,kind,id);
                 """)
         } catch { sqlite3_close(handle);db=nil;throw error }
     }
@@ -55,6 +58,40 @@ final class SnapshotDatabase {
         try exec("BEGIN IMMEDIATE")
         do { try work();try exec("COMMIT") }
         catch { try? exec("ROLLBACK");throw error }
+    }
+    func binding(_ id:UUID)throws->PairBinding? {
+        try statement("SELECT binding FROM lite_pair WHERE id=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return try JSONDecoder().decode(PairBinding.self,from:blob(s,0))
+        }
+    }
+    func appendEvent(_ event:LiteFileEvent)throws {
+        try statement("INSERT INTO lite_event(cycle,kind,path,payload) VALUES(?,?,?,?)"){s in
+            try bind(event.cycle.uuidString,1,s);try bind(event.kind.rawValue,2,s)
+            try bind(event.path,3,s);try bind(JSONEncoder().encode(event),4,s);try done(s)
+        }
+    }
+    func events(cycle:UUID,kind:LiteFileEvent.Kind,query:String,offset:Int,limit:Int)throws->[LiteFileEvent]{
+        try statement("SELECT payload FROM lite_event WHERE cycle=? AND kind=? AND ( ?='' OR instr(lower(path),lower(?))>0 ) ORDER BY id LIMIT ? OFFSET ?"){s in
+            try bind(cycle.uuidString,1,s);try bind(kind.rawValue,2,s);try bind(query,3,s);try bind(query,4,s)
+            guard sqlite3_bind_int64(s,5,Int64(max(1,min(250,limit))))==SQLITE_OK,
+                  sqlite3_bind_int64(s,6,Int64(max(0,offset)))==SQLITE_OK else{throw failure()}
+            var rows:[LiteFileEvent]=[]
+            while true{
+                let rc=sqlite3_step(s)
+                if rc==SQLITE_DONE{return rows}
+                guard rc==SQLITE_ROW else{throw failure()}
+                rows.append(try JSONDecoder().decode(LiteFileEvent.self,from:blob(s,0)))
+            }
+        }
+    }
+    // Keep detail history for the same rolling set of completed cycle summaries.
+    func pruneEvents(keeping cycles:[UUID])throws {
+        let ids=cycles.map{"'"+$0.uuidString+"'"}.joined(separator:",")
+        try exec(ids.isEmpty ? "DELETE FROM lite_event":"DELETE FROM lite_event WHERE cycle NOT IN ("+ids+")")
     }
     func read(_ id:UUID)throws->SavedPair? {
         let header:(PairBinding,Bool,Date)?=try statement("SELECT binding,dirty,verified FROM lite_pair WHERE id=?"){s in
@@ -111,10 +148,11 @@ final class SnapshotDatabase {
     func remove(_ id:UUID,_ path:String)throws {
         try statement("DELETE FROM lite_entry WHERE pair=? AND path=?"){s in try bind(id.uuidString,1,s);try bind(path,2,s);try done(s)}
     }
-    func complete(_ id:UUID,path:String,entry:SnapshotEntry?)throws {
+    func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil)throws {
         try transaction {
             if let entry { try put(id,path,entry) }
             else { try remove(id,path) }
+            if let event {try appendEvent(event)}
             try dirty(id,false)
         }
     }
@@ -124,5 +162,50 @@ final class SnapshotDatabase {
             try bind(id.uuidString,2,s);try bind(action,3,s);try bind(result,4,s);try done(s)
         }
         try exec("DELETE FROM lite_history WHERE id < (SELECT MAX(id)-10000 FROM lite_history)")
+    }
+}
+
+public struct LiteFileEvent:Codable,Equatable,Sendable,Identifiable {
+    public enum Kind:String,Codable,Sendable,CaseIterable {
+        case new,updated,deleted,renamed,skipped,error
+        public var title:String {
+            switch self{case .new:return "Nuovi";case .updated:return "Aggiornati";case .deleted:return "Eliminati";case .renamed:return "Rettificati";case .skipped:return "Saltati";case .error:return "Errori"}
+        }
+    }
+    public let id:UUID
+    public let cycle:UUID
+    public let kind:Kind
+    public let path:String
+    public let sourceRoot:String
+    public let destinationRoot:String
+    public let renamedPath:String?
+    public let bytes:Int64?
+    public let message:String
+    public let at:Date
+    public init(cycle:UUID,kind:Kind,path:String,sourceRoot:String="",destinationRoot:String="",renamedPath:String?=nil,bytes:Int64?=nil,message:String=""){
+        id=UUID();self.cycle=cycle;self.kind=kind;self.path=path;self.sourceRoot=sourceRoot;self.destinationRoot=destinationRoot;self.renamedPath=renamedPath;self.bytes=bytes;self.message=message;at=Date()
+    }
+    public var sourceURL:URL? { Self.safeURL(root:sourceRoot,path:renamedPath ?? path) }
+    public var destinationURL:URL? { Self.safeURL(root:destinationRoot,path:path) }
+    private static func safeURL(root:String,path:String)->URL? {
+        guard root.hasPrefix("/"),!path.isEmpty,!path.hasPrefix("/"),
+            path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy({!$0.isEmpty && $0 != "." && $0 != ".."}) else{return nil}
+        return URL(fileURLWithPath:root).appendingPathComponent(path)
+    }
+}
+/// Read-only, paginated history; never opens or changes mirror state.
+public enum LiteFileHistory {
+    public static func events(stateDirectory:URL,cycle:UUID,kind:LiteFileEvent.Kind,query:String="",offset:Int=0,limit:Int=100)throws->[LiteFileEvent]{
+        let url=stateDirectory.appendingPathComponent("snapshot.sqlite3")
+        guard FileManager.default.fileExists(atPath:url.path) else{return []}
+        let db=try SnapshotDatabase(url,readOnly:true)
+        return try db.events(cycle:cycle,kind:kind,query:query,offset:offset,limit:limit)
+    }
+    public static func expectedDestination(stateDirectory:URL,pair:MirrorPair)throws->DirectoryBinding?{
+        let url=stateDirectory.appendingPathComponent("snapshot.sqlite3")
+        guard FileManager.default.fileExists(atPath:url.path) else{return nil}
+        let db=try SnapshotDatabase(url,readOnly:true)
+        guard let binding=try db.binding(pair.id),binding.targetPath==pair.destination,binding.sourcePath==pair.source else{return nil}
+        return binding.target
     }
 }
