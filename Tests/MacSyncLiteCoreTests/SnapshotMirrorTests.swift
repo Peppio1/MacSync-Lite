@@ -214,7 +214,8 @@ final class SnapshotMirrorTests:XCTestCase {
     func testProcessLockPreventsConcurrentEngine()throws {
         try lab{l in
             let e=try engine(l)
-            withExtendedLifetime(e){ XCTAssertThrowsError(try engine(l)) }
+            XCTAssertThrowsError(try engine(l))
+            withExtendedLifetime(e) { }
         }
     }
     func testActualSMBAndRclonePersistentDelta()throws {
