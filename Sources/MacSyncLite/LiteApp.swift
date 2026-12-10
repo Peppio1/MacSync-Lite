@@ -81,6 +81,8 @@ private final class Cancellation: @unchecked Sendable {
         do {
             try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             appLock=try ExclusiveArchiveLock(url:state.appendingPathComponent("application.lock"))
+            let didReset=try LiteFactoryReset.completeIfScheduled(in:state)
+            if didReset {status="Dati di MacSync-Lite azzerati. Configurare le cartelle e avviare Scansione destinazione."}
             let file=state.appendingPathComponent("settings.json")
             if FileManager.default.fileExists(atPath:file.path) {
                 settings=try JSONDecoder().decode(Settings.self,from:Data(contentsOf:file))
@@ -229,6 +231,27 @@ private final class Cancellation: @unchecked Sendable {
     func removePair(_ id:UUID){
         guard ready,!busy,!updateMode else{return}
         settings.pairs.removeAll{$0.id==id}
+    }
+    func resetApplicationData(){
+        guard ready,!busy,!updateMode,!probeInFlight,!previewOnly,appLock != nil else{return}
+        do {
+            try LiteFactoryReset.schedule(in:state,configuredPaths:settings.pairs.flatMap{[$0.source,$0.destination]})
+            ready=false
+            timer?.invalidate()
+            // The helper waits for the application process to exit, so the
+            // next instance obtains the real application lock before reset.
+            // Positional arguments avoid shell interpolation of the app path.
+            if Bundle.main.bundleURL.pathExtension.lowercased()=="app" {
+                let helper=Process()
+                helper.executableURL=URL(fileURLWithPath:"/bin/sh")
+                helper.arguments=["-c","i=0; while /bin/kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 100 ]; do /bin/sleep 0.1; i=$((i+1)); done; if ! /bin/kill -0 \"$1\" 2>/dev/null; then /usr/bin/open -n \"$2\"; fi","macsync-lite-reset",String(ProcessInfo.processInfo.processIdentifier),Bundle.main.bundleURL.path]
+                helper.standardInput=FileHandle.nullDevice;helper.standardOutput=FileHandle.nullDevice;helper.standardError=FileHandle.nullDevice
+                do{try helper.run()}catch{
+                    let alert=NSAlert();alert.messageText="Riavvio manuale necessario";alert.informativeText="Riapri MacSync-Lite per completare l'azzeramento.";alert.runModal()
+                }
+            }
+            NSApp.terminate(nil)
+        } catch {status="Azzeramento non eseguito: "+error.localizedDescription}
     }
     func togglePause(){paused.toggle()}
     var supportDirectory:URL {state}
@@ -897,6 +920,12 @@ private struct LiteFolderZone:View {
                     if updates.available != nil{Button("Aggiorna…"){updates.showAvailable()}}
                 }.disabled(!updatesConfigured || locked)
             }
+            LitePanel("Manutenzione",icon:"trash"){
+                Text("Elimina configurazione, snapshot, registro e backup interni di MacSync-Lite. Non modifica sorgenti, destinazioni o Portachiavi.").font(.caption).foregroundStyle(.secondary)
+                Button("Azzera dati…",role:.destructive){
+                    confirmation=LiteConfirmation(title:"Azzerare i dati di MacSync-Lite?",message:"Il programma chiuderà e si riavvierà con una configurazione vuota. I file sincronizzati e i dati di MacSync originale restano intatti.",icon:"trash",button:"Azzera e riavvia",destructive:true,action:{model.resetApplicationData()})
+                }
+            }.disabled(locked)
         }
     }
     private func timeEditor(audit:Bool)->some View {

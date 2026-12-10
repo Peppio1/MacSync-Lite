@@ -257,7 +257,9 @@ public final class MirrorEngine {
 
     /// Build a complete local rename plan first. No suffix invention, no
     /// overwrite, no rename on the server. Deepest paths first.
-    private func rectify(_ items:[String:FileStamp],pair:BoundPair,target:[String:SnapshotEntry],cancelled:()->Bool,cycle:UUID?)throws->Int {
+    private func rectify(_ items:[String:FileStamp],pair:BoundPair,target:[String:SnapshotEntry],cancelled:()->Bool,cycle:UUID?)throws->[String:(before:FileStamp,after:FileStamp)] {
+        guard items.keys.contains(where:{!WindowsPathSafety.validRelativePath($0)}) else{return [:]}
+        var repaired:[String:(before:FileStamp,after:FileStamp)]=[:]
         var occupied:[String:Set<String>]=[:],assigned:[String:String]=[:]
         var sourceCounts:[String:Int]=[:],targetKeys=Set<String>(),assignedKeys=Set<String>()
         let ordered=items.keys.sorted()
@@ -335,16 +337,18 @@ public final class MirrorEngine {
             }
             let final=try FileStamp(rawStat(parent.url.appendingPathComponent(new)))
             guard final.sameObject(original) else{throw MountedCopyError.sourceChanging}
+            var oldPrefix="",parts:[String]=[]
+            for part in path.split(separator:"/").map(String.init) {
+                oldPrefix=oldPrefix.isEmpty ? part:oldPrefix+"/"+part
+                parts.append(assigned[oldPrefix] ?? part)
+            }
+            let finalPath=parts.joined(separator:"/")
+            repaired[finalPath]=(original,final)
             if let cycle {
-                var oldPrefix="",parts:[String]=[]
-                for part in path.split(separator:"/").map(String.init) {
-                    oldPrefix=oldPrefix.isEmpty ? part:oldPrefix+"/"+part
-                    parts.append(assigned[oldPrefix] ?? part)
-                }
-                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.renamed,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,renamedPath:parts.joined(separator:"/"),message:"Rettifica nome sulla sorgente"))
+                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.renamed,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,renamedPath:finalPath,message:"Rettifica nome sulla sorgente"))
             }
         }
-        return moves.count
+        return repaired
     }
     private struct Plan {
         let config:MirrorPair
@@ -478,9 +482,9 @@ public final class MirrorEngine {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
         var source=try scan(pair,.source,cancelled,onScan,onProgress)
-        let renamed=rectifyNames ? try rectify(source,pair:pair,target:saved.entries,cancelled:cancelled,cycle:cycle) : 0
-        result.renamed+=renamed
-        if renamed>0 { source=try scan(pair,.source,cancelled,onScan,onProgress) }
+        let repaired=rectifyNames ? try rectify(source,pair:pair,target:saved.entries,cancelled:cancelled,cycle:cycle) : [:]
+        result.renamed+=repaired.count
+        if !repaired.isEmpty { source=try scan(pair,.source,cancelled,onScan,onProgress) }
         try validPaths(source)
         let target=saved.entries
         var targetFold:[String:String]=[:]
@@ -500,7 +504,15 @@ public final class MirrorEngine {
             if item.kind == .directory {
                 if target[path]==nil { dirs.append(path) }
             } else if target[path]?.sourceProof != item {
-                if now-item.stableSince<age {
+                // A verified rename changes ctime by itself. Use the pre-rename
+                // stable age only if the rescan matches the exact post-rename
+                // stamp, and content size/mtime/identity did not change.
+                var stableSince=item.stableSince
+                if let repair=repaired[path],repair.after==item,repair.before.sameObject(item),
+                   repair.before.size==item.size,repair.before.mSec==item.mSec,repair.before.mNS==item.mNS{
+                    stableSince=repair.before.stableSince
+                }
+                if now-stableSince<age {
                     result.skippedUnstable+=1
                     if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:item.size,message:"File in modifica; rimandato"))}
                 }
