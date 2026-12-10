@@ -168,9 +168,9 @@ struct SafeParent {
         guard s.st_dev==device else { throw MountedCopyError.volumeChanged }
         return try FileStamp(s)
     }
-    func item() throws -> FileStamp? {
+    func item(literal:Bool=false) throws -> FileStamp? {
         let names=try FileManager.default.contentsOfDirectory(atPath:url.path)
-        let aliases=names.filter{WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(name)}
+        let aliases=names.filter{literal ? exact($0,name):WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(name)}
         if aliases.isEmpty {
             guard try withFD({try checkedLeaf($0)})==nil else { throw MountedCopyError.destinationConflict }
             return nil
@@ -180,7 +180,7 @@ struct SafeParent {
         return actual
     }
 }
-func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true, expectedDirectory:((String)->FileStamp?)?=nil) throws -> SafeParent? {
+func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true, literal:Bool=false, expectedDirectory:((String)->FileStamp?)?=nil) throws -> SafeParent? {
     let parts=path.split(separator:"/",omittingEmptySubsequences:false).map(String.init)
     guard !parts.isEmpty,parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") }),
           !requireValid || WindowsPathSafety.validRelativePath(path) else { throw MountedCopyError.unsafeFile }
@@ -191,7 +191,7 @@ func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true, exp
         let s=try rawStat(parent)
         guard s.st_dev==device else { throw MountedCopyError.volumeChanged }
         let access=SafeParent(url:parent,name:part,device:device,stamp:try FileStamp(s))
-        guard let item=try access.item() else { return nil }
+        guard let item=try access.item(literal:literal) else { return nil }
         guard item.kind == .directory else { throw MountedCopyError.destinationConflict }
         if let expectedDirectory {
             guard let expected=expectedDirectory(prefix),item.sameObject(expected) else { throw MountedCopyError.destinationChanging }

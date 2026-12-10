@@ -257,48 +257,91 @@ public final class MirrorEngine {
 
     /// Build a complete local rename plan first. No suffix invention, no
     /// overwrite, no rename on the server. Deepest paths first.
-    private func rectify(_ items:[String:FileStamp],pair:BoundPair,cancelled:()->Bool,cycle:UUID?)throws->Int {
-        var names:[String:Set<String>]=[:]
-        var moves:[(String,String,FileStamp)]=[]
-        for (path,stamp) in items {
-            let parts=path.split(separator:"/").map(String.init), leaf=parts.last!
+    private func rectify(_ items:[String:FileStamp],pair:BoundPair,target:[String:SnapshotEntry],cancelled:()->Bool,cycle:UUID?)throws->Int {
+        var occupied:[String:Set<String>]=[:],assigned:[String:String]=[:]
+        var sourceCounts:[String:Int]=[:],targetKeys=Set<String>(),assignedKeys=Set<String>()
+        let ordered=items.keys.sorted()
+        // Reserve every existing source spelling. An unchanged valid file always
+        // has priority over a proposed repair, independently of dictionary order.
+        for path in ordered {
+            let parts=path.split(separator:"/").map(String.init)
             let parent=parts.dropLast().joined(separator:"/")
-            let proposed:String
-            if WindowsPathSafety.validComponent(leaf) { proposed=leaf }
-            else {
-                guard let name=NameRectification.proposedName(leaf) else {
-                    throw LiteError.blocked("Nome da correggere manualmente: "+path)
-                }
-                proposed=name
-                moves.append((path,name,stamp))
-            }
-            guard names[parent,default:[]].insert(WindowsPathSafety.comparisonFold(proposed)).inserted else {
-                throw LiteError.blocked("Collisione dopo rettifica: "+path)
-            }
+            let fold=WindowsPathSafety.comparisonFold(parts.last!)
+            occupied[parent,default:[]].insert(fold)
+            sourceCounts[parent+"\0"+fold,default:0]+=1
         }
-        for (path,new,original) in moves.sorted(by:{ $0.0.split(separator:"/").count > $1.0.split(separator:"/").count }) {
-            try check(pair,cancelled)
-            guard let parent=try parentOf(path,root:pair.source,device:pair.sourceDevice,requireValid:false),
-                  let current=try parent.item(),current.sameObject(original),
-                  original.kind == .directory || current==original else { throw MountedCopyError.sourceChanging }
-            let listed=try FileManager.default.contentsOfDirectory(atPath:parent.url.path)
-            guard !listed.contains(where:{ !exact($0,parent.name) && WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(new) }) else {
-                throw MountedCopyError.destinationConflict
+        // Also avoid a different known server path when selecting a repaired
+        // name. The existing snapshot is sufficient; no extra SMB listing.
+        for path in target.keys {
+            let parts=path.split(separator:"/").map(String.init)
+            let parent=parts.dropLast().joined(separator:"/"),fold=WindowsPathSafety.comparisonFold(parts.last!)
+            occupied[parent,default:[]].insert(fold)
+            targetKeys.insert(parent+"\0"+fold)
+        }
+        var moves:[(String,String,FileStamp)]=[]
+        var validGroups:[String:Set<String>]=[:]
+        for path in ordered {
+            let parts=path.split(separator:"/").map(String.init),leaf=parts.last!
+            let parent=parts.dropLast().joined(separator:"/")
+            let stamp=items[path]!
+            if WindowsPathSafety.validComponent(leaf) {
+                guard validGroups[parent,default:[]].insert(WindowsPathSafety.comparisonFold(leaf)).inserted else {
+                    throw LiteError.blocked("Nomi validi distinti ma equivalenti in Windows: "+path)
+                }
+                continue
             }
+            guard let base=NameRectification.proposedName(leaf) else{throw LiteError.blocked("Nome da correggere manualmente: "+path)}
+            // Own old spelling may fold to its corrected spelling. Allow
+            // that only if no other source or target sibling uses the key.
+            let fold=WindowsPathSafety.comparisonFold(base)
+            let key=parent+"\0"+fold
+            let siblings=(sourceCounts[key] ?? 0)>1
+            let targetCollision=targetKeys.contains(key)
+            let assignedCollision=assignedKeys.contains(key)
+            var name=base
+            if (occupied[parent]?.contains(fold)==true) && (fold != WindowsPathSafety.comparisonFold(leaf) || siblings || targetCollision || assignedCollision) {
+                let ext=stamp.kind == .file ? (base as NSString).pathExtension:""
+                let stem=ext.isEmpty ? base:(base as NSString).deletingPathExtension
+                var found:String?
+                for n in 1...100_000 {
+                    let suffix="(\(n))"+(ext.isEmpty ? "":"."+ext)
+                    var prefix=stem
+                    while !prefix.isEmpty && (prefix+suffix).utf16.count>255 {prefix.removeLast()}
+                    let candidate=prefix+suffix
+                    if WindowsPathSafety.validComponent(candidate),occupied[parent]?.contains(WindowsPathSafety.comparisonFold(candidate)) != true {found=candidate;break}
+                }
+                guard let found else{throw LiteError.blocked("Nessun suffisso disponibile: "+path)}
+                name=found
+            }
+            occupied[parent,default:[]].insert(WindowsPathSafety.comparisonFold(name))
+            assignedKeys.insert(parent+"\0"+WindowsPathSafety.comparisonFold(name))
+            assigned[path]=name
+            moves.append((path,name,stamp))
+        }
+        for (path,new,original) in moves.sorted(by:{a,b in
+            let x=a.0.split(separator:"/").count,y=b.0.split(separator:"/").count
+            return x==y ? a.0<b.0:x>y
+        }) {
+            try check(pair,cancelled)
+            guard let parent=try parentOf(path,root:pair.source,device:pair.sourceDevice,requireValid:false,literal:true,expectedDirectory:{items[$0]}),
+                  let current=try parent.item(literal:true),current.sameObject(original),
+                  original.kind == .directory || current==original else{throw MountedCopyError.sourceChanging}
+            let listed=try FileManager.default.contentsOfDirectory(atPath:parent.url.path)
+            guard !listed.contains(where:{!exact($0,parent.name) && WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(new)}) else{throw MountedCopyError.destinationConflict}
             try parent.withFD{fd in
-                guard try parent.checkedLeaf(fd)==current else { throw MountedCopyError.sourceChanging }
+                guard try parent.checkedLeaf(fd)==current else{throw MountedCopyError.sourceChanging}
                 let rc=parent.name.withCString{old in new.withCString{renameatx_np(fd,old,fd,$0,UInt32(RENAME_EXCL))}}
-                guard rc==0 else { throw MountedCopyError.copyFailed(Int(errno)) }
+                guard rc==0 else{throw MountedCopyError.copyFailed(Int(errno))}
             }
             let final=try FileStamp(rawStat(parent.url.appendingPathComponent(new)))
-            guard final.sameObject(original) else { throw MountedCopyError.sourceChanging }
+            guard final.sameObject(original) else{throw MountedCopyError.sourceChanging}
             if let cycle {
-                // Ancestor folders may be rectified later; compute their final names too.
-                let finalPath=path.split(separator:"/").map{part in
-                    let name=String(part)
-                    return WindowsPathSafety.validComponent(name) ? name:(NameRectification.proposedName(name) ?? name)
-                }.joined(separator:"/")
-                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.renamed,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,renamedPath:finalPath,message:"Rettifica nome sulla sorgente"))
+                var oldPrefix="",parts:[String]=[]
+                for part in path.split(separator:"/").map(String.init) {
+                    oldPrefix=oldPrefix.isEmpty ? part:oldPrefix+"/"+part
+                    parts.append(assigned[oldPrefix] ?? part)
+                }
+                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.renamed,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,renamedPath:parts.joined(separator:"/"),message:"Rettifica nome sulla sorgente"))
             }
         }
         return moves.count
@@ -332,10 +375,11 @@ public final class MirrorEngine {
         let path=pending.path
         onProgress(LiteProgress(phase:"Recupero operazione interrotta",path:pair.target.lastPathComponent+"/"+path))
         try check(pair,cancelled)
-        guard let target=try parentOf(path,root:pair.target,device:pair.targetDevice,expectedDirectory:{saved.entries[$0]?.target}) else{
+        let literal=pending.kind == .delete && !WindowsPathSafety.validRelativePath(path)
+        guard let target=try parentOf(path,root:pair.target,device:pair.targetDevice,requireValid:!literal,literal:literal,expectedDirectory:pending.kind == .delete ? nil:{saved.entries[$0]?.target}) else{
             throw LiteError.blocked("Cartella di destinazione non riconoscibile: eseguire Verifica archivio")
         }
-        let actual=try target.item()
+        let actual=try target.item(literal:literal)
         var entry=pending.previous
         var event:LiteFileEvent.Kind?
         var message="Operazione non pubblicata; ripianificazione"
@@ -344,6 +388,8 @@ public final class MirrorEngine {
             // Retry from the fresh plan, not from stale operations.
         } else if pending.kind == .delete,actual==nil,pending.previous != nil {
             entry=nil;event = .deleted;message="Recupero: cancellazione già confermata"
+        } else if pending.kind == .delete,actual != nil {
+            // Live object still exists; retain prior snapshot and retry from fresh source.
         } else if pending.kind != .delete,let actual,let expected=pending.source,
                   let source=try parentOf(path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}) {
             if pending.kind == .copy,
@@ -373,8 +419,8 @@ public final class MirrorEngine {
             throw LiteError.blocked("Destinazione modificata o stato incerto per "+path+": eseguire Verifica archivio")
         }
         try check(pair,cancelled)
-        guard let confirmed=try parentOf(path,root:pair.target,device:pair.targetDevice,expectedDirectory:{saved.entries[$0]?.target}),
-              try confirmed.item()==actual else{throw MountedCopyError.destinationChanging}
+        guard let confirmed=try parentOf(path,root:pair.target,device:pair.targetDevice,requireValid:!literal,literal:literal,expectedDirectory:pending.kind == .delete ? nil:{saved.entries[$0]?.target}),
+              try confirmed.item(literal:literal)==actual else{throw MountedCopyError.destinationChanging}
         let detail:LiteFileEvent?
         if let cycle,let event {
             detail=LiteFileEvent(cycle:cycle,kind:event,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:entry?.target.kind == .file ? entry?.target.size:nil,message:message)
@@ -404,7 +450,7 @@ public final class MirrorEngine {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
         var source=try scan(pair,.source,cancelled,onScan,onProgress)
-        let renamed=rectifyNames ? try rectify(source,pair:pair,cancelled:cancelled,cycle:cycle) : 0
+        let renamed=rectifyNames ? try rectify(source,pair:pair,target:saved.entries,cancelled:cancelled,cycle:cycle) : 0
         result.renamed+=renamed
         if renamed>0 { source=try scan(pair,.source,cancelled,onScan,onProgress) }
         try validPaths(source)
@@ -579,37 +625,42 @@ public final class MirrorEngine {
     private func delete(_ path:String,plan:Plan,cancelled:()->Bool,diagnostic:(SyncLogLevel,String)->Void)throws {
         let p=plan.pair
         try check(p,cancelled)
-        if let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),try source.item() != nil {
-            throw MountedCopyError.sourceChanging
+        guard plan.target[path] != nil else{throw MountedCopyError.destinationConflict}
+        let literal = !WindowsPathSafety.validRelativePath(path)
+        // Literal legacy names are never supplied to Rclone's path parser.
+        // Only repairable nontechnical names may be removed.
+        guard !literal || path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy({
+            let name=String($0)
+            return WindowsPathSafety.validComponent(name) || NameRectification.proposedName(name) != nil
+        }) else{throw MountedCopyError.unsafeFile}
+        func absent()throws {
+            if let source=try parentOf(path,root:p.source,device:p.sourceDevice,requireValid:false,literal:true,expectedDirectory:{plan.source[$0]}),
+               try source.item(literal:true) != nil {throw MountedCopyError.sourceChanging}
         }
-        guard let old=plan.target[path] else { throw MountedCopyError.destinationConflict }
-        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
-              let actual=try parent.item() else {
-            // Confirmed exact absence on still-bound destination is safe.
+        try absent()
+        guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,requireValid:!literal,literal:literal),
+              let actual=try parent.item(literal:literal) else {
             try check(p,cancelled);return
         }
-        guard old.target.kind == .directory ? actual.sameObject(old.target) : actual==old.target else {
-            throw MountedCopyError.destinationChanging
-        }
-        // Reconfirm absence immediately before deleting; never recursively
-        // remove directories, including unexpected server-side children.
-        if let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),try source.item() != nil {
-            throw MountedCopyError.sourceChanging
-        }
-        try check(p,cancelled)
-        if let direct=smbTransfer(p) {
-            guard try parent.item()==actual else { throw MountedCopyError.destinationChanging }
+        // The source is authoritative. Historical file timestamps, content,
+        // inode and size do not veto removal of a currently absent source path.
+        // Verify the live object immediately before mutation instead.
+        try absent();try check(p,cancelled)
+        guard try parent.item(literal:literal)==actual else{throw MountedCopyError.destinationChanging}
+        if let direct=smbTransfer(p),!literal {
             try direct.pathOperation(actual.kind == .directory ? "rmdir":"deletefile",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() },diagnostic:diagnostic)
         } else {
+            // Exact literal cleanup matches the old MacSync approach. Never
+            // use recursive removal, and never fall back to native copying.
             try parent.withFD{fd in
-                guard try parent.checkedLeaf(fd)==actual else { throw MountedCopyError.destinationChanging }
-                guard parent.name.withCString({unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)})==0 else {
+                guard try parent.checkedLeaf(fd)==actual else{throw MountedCopyError.destinationChanging}
+                guard parent.name.withCString({unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)})==0 else{
                     throw MountedCopyError.copyFailed(Int(errno))
                 }
             }
         }
         try check(p,cancelled)
-        guard try parent.item()==nil else { throw MountedCopyError.destinationChanging }
+        guard try parent.item(literal:literal)==nil else{throw MountedCopyError.destinationChanging}
     }
     /// One-way incremental mirror. No recursive destination enumeration:
     /// only source scans and exact checks on parents/paths being mutated.

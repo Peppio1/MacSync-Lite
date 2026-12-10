@@ -212,16 +212,49 @@ final class SnapshotMirrorTests:XCTestCase {
             XCTAssertEqual(try runCycle(e,[l.pair]).copied,0)
         }
     }
-    func testCollisionBlocksBeforeRemoteChanges()throws {
+    func testCollisionGetsFirstFreeSuffix()throws {
         try lab{l in
             try write("a","photo.jpg ",l.source)
             try write("b","photo.jpg",l.source)
+            try write("c","photo(1).jpg",l.source)
+            try write("d","Album./nested.jpg ",l.source)
+            try write("e","Album-/keep.jpg",l.source)
             let e=try engine(l)
             _=try e.verifyArchive([l.pair])
-            XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
-            XCTAssertEqual(try read("photo.jpg ",l.source),"a")
-            XCTAssertEqual(try read("photo.jpg",l.source),"b")
-            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("photo.jpg").path))
+            let delta=try runCycle(e,[l.pair])
+            XCTAssertEqual(delta.renamed,3)
+            XCTAssertEqual(try read("photo(2).jpg",l.source),"a")
+            XCTAssertEqual(try read("photo.jpg",l.target),"b")
+            XCTAssertEqual(try read("photo(1).jpg",l.target),"c")
+            XCTAssertEqual(try read("photo(2).jpg",l.target),"a")
+            XCTAssertEqual(try read("Album-(1)/nested.jpg",l.target),"d")
+            XCTAssertEqual(try read("Album-/keep.jpg",l.target),"e")
+            XCTAssertEqual(try runCycle(e,[l.pair]).copied,0)
+        }
+    }
+    func testIncompletePairsAndAuthoritativeDeletion()throws {
+        try lab{l in
+            let fm=FileManager.default
+            let sourceOnly=l.base.appendingPathComponent("source-only")
+            let targetOnly=l.base.appendingPathComponent("target-only")
+            try fm.createDirectory(at:sourceOnly,withIntermediateDirectories:true)
+            try fm.createDirectory(at:targetOnly,withIntermediateDirectories:true)
+            try write("s","solo.jpg",sourceOnly);try write("t","solo.jpg",targetOnly)
+            try write("keep","keep.jpg",l.source)
+            try write("old","old.jpg",l.target)
+            let empty=MirrorPair(source:"",destination:""),src=MirrorPair(source:sourceOnly.path,destination:""),dst=MirrorPair(source:"",destination:targetOnly.path)
+            let pairs=[empty,l.pair,src,dst]
+            let e=try engine(l)
+            XCTAssertEqual(try e.scanSources(pairs).sourceTotals?.files,2)
+            let audit=try e.scanDestinations(pairs)
+            XCTAssertEqual(audit.destinationTotals?.files,2)
+            XCTAssertEqual(audit.destinationCapacity?.count,1)
+            // Externally replaced since inventory, but absent from source.
+            try write("externally modified","old.jpg",l.target)
+            XCTAssertEqual(try runCycle(e,pairs).deleted,1)
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("old.jpg").path))
+            XCTAssertEqual(try read("solo.jpg",targetOnly),"t")
+            XCTAssertEqual(try read("keep.jpg",l.target),"keep")
         }
     }
     func testExternallyChangedTargetIsNotOverwritten()throws {
