@@ -285,13 +285,14 @@ public struct LiteFileEvent:Codable,Equatable,Sendable,Identifiable {
     public let sourceRoot:String
     public let destinationRoot:String
     public let renamedPath:String?
+    public let sourceRelativePath:String?
     public let bytes:Int64?
     public let message:String
     public let at:Date
-    public init(cycle:UUID,kind:Kind,path:String,sourceRoot:String="",destinationRoot:String="",renamedPath:String?=nil,bytes:Int64?=nil,message:String=""){
-        id=UUID();self.cycle=cycle;self.kind=kind;self.path=path;self.sourceRoot=sourceRoot;self.destinationRoot=destinationRoot;self.renamedPath=renamedPath;self.bytes=bytes;self.message=message;at=Date()
+    public init(cycle:UUID,kind:Kind,path:String,sourceRoot:String="",destinationRoot:String="",renamedPath:String?=nil,bytes:Int64?=nil,message:String="",sourceRelativePath:String?=nil){
+        id=UUID();self.cycle=cycle;self.kind=kind;self.path=path;self.sourceRoot=sourceRoot;self.destinationRoot=destinationRoot;self.renamedPath=renamedPath;self.sourceRelativePath=sourceRelativePath;self.bytes=bytes;self.message=message;at=Date()
     }
-    public var sourceURL:URL? { Self.safeURL(root:sourceRoot,path:renamedPath ?? path) }
+    public var sourceURL:URL? { Self.safeURL(root:sourceRoot,path:renamedPath ?? sourceRelativePath ?? path) }
     public var destinationURL:URL? { Self.safeURL(root:destinationRoot,path:path) }
     private static func safeURL(root:String,path:String)->URL? {
         guard root.hasPrefix("/"),!path.isEmpty,!path.hasPrefix("/"),

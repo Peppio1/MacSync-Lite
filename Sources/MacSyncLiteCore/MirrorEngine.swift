@@ -258,7 +258,8 @@ public final class MirrorEngine {
     /// Build a complete local rename plan first. No suffix invention, no
     /// overwrite, no rename on the server. Deepest paths first.
     private func rectify(_ items:[String:FileStamp],pair:BoundPair,target:[String:SnapshotEntry],cancelled:()->Bool,cycle:UUID?)throws->[String:(before:FileStamp,after:FileStamp)] {
-        guard items.keys.contains(where:{!WindowsPathSafety.validRelativePath($0)}) else{return [:]}
+        var seen=Set<String>()
+        guard items.keys.contains(where:{!WindowsPathSafety.validRelativePath($0) || !seen.insert(WindowsPathSafety.comparisonFold($0)).inserted}) else{return [:]}
         var repaired:[String:(before:FileStamp,after:FileStamp)]=[:]
         var occupied:[String:Set<String>]=[:],assigned:[String:String]=[:]
         var sourceCounts:[String:Int]=[:],targetKeys=Set<String>(),assignedKeys=Set<String>()
@@ -286,13 +287,10 @@ public final class MirrorEngine {
             let parts=path.split(separator:"/").map(String.init),leaf=parts.last!
             let parent=parts.dropLast().joined(separator:"/")
             let stamp=items[path]!
-            if WindowsPathSafety.validComponent(leaf) {
-                guard validGroups[parent,default:[]].insert(WindowsPathSafety.comparisonFold(leaf)).inserted else {
-                    throw LiteError.blocked("Nomi validi distinti ma equivalenti in Windows: "+path)
-                }
-                continue
-            }
-            guard let base=NameRectification.proposedName(leaf) else{throw LiteError.blocked("Nome da correggere manualmente: "+path)}
+            let valid=WindowsPathSafety.validComponent(leaf)
+            if valid && validGroups[parent,default:[]].insert(WindowsPathSafety.comparisonFold(leaf)).inserted {continue}
+            // A second distinct valid local spelling must also get a suffix.
+            guard let base=valid ? leaf:NameRectification.proposedName(leaf) else{throw LiteError.blocked("Nome da correggere manualmente: "+path)}
             // Own old spelling may fold to its corrected spelling. Allow
             // that only if no other source or target sibling uses the key.
             let fold=WindowsPathSafety.comparisonFold(base)
@@ -354,19 +352,34 @@ public final class MirrorEngine {
         let config:MirrorPair
         let pair:BoundPair
         let source:[String:FileStamp]
+        let sourcePaths:[String:String]
+        let actualSource:[String:FileStamp]
         var target:[String:SnapshotEntry]
         let directories:[String]
         let copies:[String]
         let deletes:[String]
         var heldPaths:Set<String>=[]
+        var incompleteCopies:Set<String>=[]
+        func sourcePath(_ path:String)->String {sourcePaths[path] ?? path}
+        func sourceLocationForAbsence(_ path:String)->String {
+            var parts=path.split(separator:"/").map(String.init),tail:[String]=[]
+            while !parts.isEmpty {
+                if let mapped=sourcePaths[parts.joined(separator:"/")] {return ([mapped]+Array(tail.reversed())).joined(separator:"/")}
+                tail.append(parts.removeLast())
+            }
+            return path
+        }
     }
     private func intent(_ plan:Plan,_ path:String,_ kind:MutationIntent.Kind)->MutationIntent {
         var ancestors:[String:FileStamp]=[:],prefix=""
-        for component in path.split(separator:"/").dropLast() {
+        let sourcePath=plan.sourcePath(path)
+        for component in sourcePath.split(separator:"/").dropLast() {
             prefix=prefix.isEmpty ? String(component):prefix+"/"+component
-            if let stamp=plan.source[prefix]{ancestors[prefix]=stamp}
+            if let stamp=plan.actualSource[prefix]{ancestors[prefix]=stamp}
         }
-        return MutationIntent(pair:plan.config.id,path:path,kind:kind,previous:plan.target[path],source:plan.source[path],sourceParents:ancestors,bootSession:bootSession)
+        var record=MutationIntent(pair:plan.config.id,path:path,kind:kind,previous:plan.target[path],source:plan.source[path],sourceParents:ancestors,bootSession:bootSession)
+        record.originalSourcePath=sourcePath
+        return record
     }
     /// Reconcile an interrupted operation without changing the server.
     /// Then the usual source scan builds a fresh plan from confirmed state.
@@ -396,7 +409,7 @@ public final class MirrorEngine {
         } else if pending.kind == .delete,actual != nil {
             // Live object still exists; retain prior snapshot and retry from fresh source.
         } else if pending.kind != .delete,let actual,let expected=pending.source,
-                  let source=try parentOf(path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}) {
+                  let source=try parentOf(pending.originalSourcePath ?? path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}) {
             if pending.kind == .copy,
                try source.item()==expected,
                expected.metadataMatches(actual),
@@ -415,7 +428,7 @@ public final class MirrorEngine {
             } else {
                 throw LiteError.blocked("Contenuto o identità non confermabili per "+path+": eseguire Verifica archivio")
             }
-            guard let sourceAfter=try parentOf(path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}),
+            guard let sourceAfter=try parentOf(pending.originalSourcePath ?? path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}),
                   let current=try sourceAfter.item(),
                   expected.kind == .directory ? current.sameObject(expected):current==expected else{
                 throw MountedCopyError.sourceChanging
@@ -428,7 +441,7 @@ public final class MirrorEngine {
               try confirmed.item(literal:literal)==actual else{throw MountedCopyError.destinationChanging}
         let detail:LiteFileEvent?
         if let cycle,let event {
-            detail=LiteFileEvent(cycle:cycle,kind:event,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:entry?.target.kind == .file ? entry?.target.size:nil,message:message)
+            detail=LiteFileEvent(cycle:cycle,kind:event,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:entry?.target.kind == .file ? entry?.target.size:nil,message:message,sourceRelativePath:pending.originalSourcePath)
         } else {detail=nil}
         // Retain the reserved capacity on uncertain operations, even when
         // retrying: Rclone may have left an unindexed temporary on the server.
@@ -487,20 +500,37 @@ public final class MirrorEngine {
         if !repaired.isEmpty { source=try scan(pair,.source,cancelled,onScan,onProgress) }
         observedSource(source)
         try validPaths(source)
+        let actualSource=source
         let target=saved.entries
-        var targetFold:[String:String]=[:]
-        for (path,_) in target {
-            let key=WindowsPathSafety.folded(path)
-            guard targetFold.updateValue(path,forKey:key)==nil else { throw MountedCopyError.destinationConflict }
+        var targetFold:[String:[String]]=[:]
+        for path in target.keys {
+            targetFold[WindowsPathSafety.folded(path),default:[]].append(path)
         }
+        // Keep server spelling in snapshot and operation paths. Source lookup
+        // uses its own exact spelling, including every ancestor component.
+        var mapped:[String:FileStamp]=[:],sourcePaths:[String:String]=[:],destPaths:[String:String]=[:]
+        var held=Set<String>(),incomplete=Set<String>()
         var dirs:[String]=[],copies:[String]=[],deletes:[String]=[]
         let now=Date().timeIntervalSince1970
-        for (path,item) in source {
-            if let alias=targetFold[WindowsPathSafety.folded(path)],!exact(alias,path) {
-                throw LiteError.blocked("Rinomina solo maiuscole/Unicode o alias sul server: "+path)
+        for sourcePath in actualSource.keys.sorted(by:shallow) {
+            let item=actualSource[sourcePath]!
+            let parts=sourcePath.split(separator:"/").map(String.init)
+            let parent=parts.dropLast().joined(separator:"/")
+            let mappedParent=destPaths[parent] ?? parent
+            let candidate=mappedParent.isEmpty ? parts.last!:mappedParent+"/"+parts.last!
+            let aliases=targetFold[WindowsPathSafety.folded(candidate)] ?? []
+            let path=aliases.count==1 ? aliases[0]:candidate
+            destPaths[sourcePath]=path
+            mapped[path]=item;sourcePaths[path]=sourcePath
+            if held.contains(where:{related($0,path)}) {
+                incomplete.insert(path);continue
             }
-            if let old=target[path],old.target.kind != item.kind {
-                throw LiteError.blocked("Sostituzione file/cartella da verificare manualmente: "+path)
+            if aliases.count>1 || (target[path] != nil && target[path]?.target.kind != item.kind) {
+                let reason=aliases.count>1 ? "Nomi equivalenti ambigui sul server: ":"Sostituzione file/cartella da verificare: "
+                if !continueOnError {throw LiteError.blocked(reason+sourcePath)}
+                held.insert(path);incomplete.insert(path);result.errors+=1
+                if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:reason+sourcePath,sourceRelativePath:sourcePath))}
+                continue
             }
             if item.kind == .directory {
                 if target[path]==nil { dirs.append(path) }
@@ -509,18 +539,20 @@ public final class MirrorEngine {
                 // stable age only if the rescan matches the exact post-rename
                 // stamp, and content size/mtime/identity did not change.
                 var stableSince=item.stableSince
-                if let repair=repaired[path],repair.after==item,repair.before.sameObject(item),
+                if let repair=repaired[sourcePath],repair.after==item,repair.before.sameObject(item),
                    repair.before.size==item.size,repair.before.mSec==item.mSec,repair.before.mNS==item.mNS{
                     stableSince=repair.before.stableSince
                 }
                 if now-stableSince<age {
-                    result.skippedUnstable+=1
-                    if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:item.size,message:"File in modifica; rimandato"))}
+                    result.skippedUnstable+=1;incomplete.insert(path)
+                    if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,bytes:item.size,message:"File in modifica; rimandato",sourceRelativePath:sourcePath))}
                 }
                 else { copies.append(path) }
             }
         }
-        for path in target.keys where source[path]==nil { deletes.append(path) }
+        source=mapped
+        let sourceFolds=Set(actualSource.keys.map{WindowsPathSafety.folded($0)})
+        for path in target.keys where !sourceFolds.contains(WindowsPathSafety.folded(path)) && !held.contains(where:{related($0,path)}) { deletes.append(path) }
         // Conservative initial threshold: no unattended empty-root or mass purge.
         if mirrorEnabled && protection.blocks(sourceCount:source.count,targetCount:target.count,deletions:deletes.count) {
             let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count)"
@@ -530,7 +562,7 @@ public final class MirrorEngine {
             deletes=[]
         }
         result.sourceEntries+=source.count;result.destinationEntries+=target.count
-        return Plan(config:config,pair:pair,source:source,target:target,directories:dirs.sorted(by:shallow),copies:copies.sorted(),deletes:deletes.sorted{shallow($1,$0)})
+        return Plan(config:config,pair:pair,source:source,sourcePaths:sourcePaths,actualSource:actualSource,target:target,directories:dirs.sorted(by:shallow),copies:copies.sorted(),deletes:deletes.sorted{shallow($1,$0)},heldPaths:held,incompleteCopies:incomplete)
     }
     // MacSync-Public v0.19.9 uses Rclone copyto with its native temporary
     // publication on SMB, where renameatx_np and hard links may be unsupported.
@@ -549,7 +581,7 @@ public final class MirrorEngine {
         try check(p,cancelled)
         guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
               try parent.item()==nil,
-              let sourceParent=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
+              let sourceParent=try parentOf(plan.sourcePath(path),root:p.source,device:p.sourceDevice,expectedDirectory:{plan.actualSource[$0]}),
               let current=try sourceParent.item(),let expected=plan.source[path],
               current.sameObject(expected),current.kind == .directory else { throw MountedCopyError.destinationConflict }
         if let direct=smbTransfer(p) {
@@ -580,7 +612,7 @@ public final class MirrorEngine {
     private func copy(_ path:String,plan:Plan,cancelled:()->Bool,diagnostic:(SyncLogLevel,String)->Void,progress:(Int64,Double)->Void)throws->SnapshotEntry {
         let p=plan.pair
         try check(p,cancelled)
-        guard let source=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
+        guard let source=try parentOf(plan.sourcePath(path),root:p.source,device:p.sourceDevice,expectedDirectory:{plan.actualSource[$0]}),
               let target=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
               let expected=plan.source[path],expected.kind == .file,
               try source.item()==expected else { throw MountedCopyError.sourceChanging }
@@ -596,7 +628,7 @@ public final class MirrorEngine {
             try expectedTarget(plan.target[path],actual:target.item())
             try direct.copyDirect(source:sourceURL,destination:destination,newFile:plan.target[path]==nil,shouldContinue:{ !cancelled() },diagnostic:diagnostic,progress:progress)
             try check(p,cancelled)
-            guard let sourceAfter=try parentOf(path,root:p.source,device:p.sourceDevice,expectedDirectory:{plan.source[$0]}),
+            guard let sourceAfter=try parentOf(plan.sourcePath(path),root:p.source,device:p.sourceDevice,expectedDirectory:{plan.actualSource[$0]}),
                   let targetAfter=try parentOf(path,root:p.target,device:p.targetDevice,expectedDirectory:{plan.target[$0]?.target}),
                   try sourceAfter.item()==expected,
                   let actual=try targetAfter.item(),
@@ -679,8 +711,8 @@ public final class MirrorEngine {
             return WindowsPathSafety.validComponent(name) || NameRectification.proposedName(name) != nil
         }) else{throw MountedCopyError.unsafeFile}
         func absent()throws {
-            if let source=try parentOf(path,root:p.source,device:p.sourceDevice,requireValid:false,literal:true,expectedDirectory:{plan.source[$0]}),
-               try source.item(literal:true) != nil {throw MountedCopyError.sourceChanging}
+            if let source=try parentOf(plan.sourceLocationForAbsence(path),root:p.source,device:p.sourceDevice,requireValid:false,literal:true,expectedDirectory:{plan.actualSource[$0]}),
+               try source.item(literal:literal) != nil {throw MountedCopyError.sourceChanging}
         }
         try absent()
         guard let parent=try parentOf(path,root:p.target,device:p.targetDevice,requireValid:!literal,literal:literal),
@@ -763,7 +795,7 @@ public final class MirrorEngine {
                         held=[]
                     }
                     var plan=try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,protection:protection,continueOnError:continueOnError,onProgress:onProgress,cycle:cycle,observedSource:{rows in sourceTotals.add(rows);observedSourceIDs.insert(config.id)})
-                    plan.heldPaths=held
+                    plan.heldPaths.formUnion(held)
                     plans.append(plan)
                 } catch {
                     if !continueOnError || cancelled(){throw error}
@@ -831,7 +863,7 @@ public final class MirrorEngine {
         }
         func event(_ kind:LiteFileEvent.Kind,_ plan:Plan,_ path:String,bytes:Int64?=nil,message:String="")->LiteFileEvent? {
             guard let cycle else{return nil}
-            return LiteFileEvent(cycle:cycle,kind:kind,path:path,sourceRoot:plan.pair.source.path,destinationRoot:plan.pair.target.path,bytes:bytes,message:message)
+            return LiteFileEvent(cycle:cycle,kind:kind,path:path,sourceRoot:plan.pair.source.path,destinationRoot:plan.pair.target.path,bytes:bytes,message:message,sourceRelativePath:plan.sourcePath(path))
         }
         // Persist intent for exactly one operation. Completion updates the
         // corresponding row and clears the intent in a single transaction.

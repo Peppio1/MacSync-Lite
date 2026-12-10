@@ -193,7 +193,7 @@ struct SafeParent {
             guard try withFD({try checkedLeaf($0)})==nil else { throw MountedCopyError.destinationConflict }
             return nil
         }
-        guard aliases.count==1,exact(aliases[0],name) else { throw MountedCopyError.destinationConflict }
+        guard aliases.count==1,(literal ? exact(aliases[0],name):aliases[0]==name) else { throw MountedCopyError.destinationConflict }
         guard let actual=try withFD({try checkedLeaf($0)}) else { throw MountedCopyError.destinationChanging }
         return actual
     }

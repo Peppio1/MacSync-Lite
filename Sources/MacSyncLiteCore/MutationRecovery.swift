@@ -13,6 +13,7 @@ struct MutationIntent:Codable,Equatable {
     let sourceParents:[String:FileStamp]
     let bootSession:String?
     var quiescent:Bool=false
+    var originalSourcePath:String?=nil
 
     static func currentBootSession()->String? {
         // A different, kernel-provided boot UUID proves no old subprocess can

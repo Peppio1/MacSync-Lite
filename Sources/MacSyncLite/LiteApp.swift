@@ -1005,15 +1005,15 @@ private struct LiteFolderZone:View {
                 func write(_ fields:[String])throws{try file.write(contentsOf:Data(LiteLogExport.row(fields,csv:csv).utf8))}
                 if csv{try write(LiteLogExport.header)}
                 for record in records {
-                    try write([formatter.string(from:record.finished),record.level,record.kind,record.message,record.id.uuidString,"Riepilogo","","","","",""])
+                    try write([formatter.string(from:record.finished),record.level,record.kind,record.message,record.id.uuidString,"Riepilogo","","","","","",""])
                     if record.kind=="Sincronizzazione" {
                         do {
                             try LiteLogExport.details(stateDirectory:directory,cycle:record.id){event in
                                 let level=event.kind == .error ? "Errore":event.kind == .skipped ? "Avviso":"Completato"
-                                try write([formatter.string(from:event.at),level,event.kind.title,event.message,record.id.uuidString,"Dettaglio",event.path,event.sourceRoot,event.destinationRoot,event.renamedPath ?? "",event.bytes.map{String($0)} ?? ""])
+                                try write([formatter.string(from:event.at),level,event.kind.title,event.message,record.id.uuidString,"Dettaglio",event.path,event.sourceRoot,event.destinationRoot,event.renamedPath ?? "",event.bytes.map{String($0)} ?? "",event.sourceRelativePath ?? event.path])
                             }
                         } catch {
-                            try write([formatter.string(from:record.finished),"Avviso","Dettagli non disponibili",error.localizedDescription,record.id.uuidString,"Dettaglio","","","","",""])
+                            try write([formatter.string(from:record.finished),"Avviso","Dettagli non disponibili",error.localizedDescription,record.id.uuidString,"Dettaglio","","","","","",""])
                         }
                     }
                 }

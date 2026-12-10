@@ -3,7 +3,7 @@ import Foundation
 /// Streaming local log export. Includes cycle summary and each recorded file
 /// event; no filesystem access to synchronized roots.
 public enum LiteLogExport {
-    public static let header=["Data e ora","Esito","Operazione","Messaggio","ID ciclo","Tipo record","Percorso relativo","Sorgente","Destinazione","Nome rettificato","Byte"]
+    public static let header=["Data e ora","Esito","Operazione","Messaggio","ID ciclo","Tipo record","Percorso relativo","Sorgente","Destinazione","Nome rettificato","Byte","Percorso relativo sorgente"]
     public static func quote(_ value:String)->String {
         let trimmed=value.drop(while:{$0.isWhitespace})
         let dangerous=trimmed.first.map{"=+-@".contains($0)} == true || value.first.map{"\t\r\n".contains($0)} == true
