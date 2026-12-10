@@ -96,6 +96,9 @@ jobs:
           grep -F 'LITE_V014_BATCH_EXPERIMENT scope=local' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_BATCH_EXPERIMENT scope=smb' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V015_BATCH_MIRROR_SMB actual=true journal_cleared=true history=true no_destination_scan=true no_recopy=true update_individual=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CONFLICT_SMB independent=true conflict_preserved=true old_mirror_preserved=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CANCEL_SMB partial_real_copy=true stopped_worker=true journal_preserved=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_E2E_SMB files=24' "$RUNNER_TEMP/lite-smb.log"
       - name: Validate direct upgrade from exact released v0.1.3 core
         run: |
           set -euo pipefail
