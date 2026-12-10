@@ -27,6 +27,7 @@ public final class MirrorEngine {
         catch { operation.unlock();throw error }
     }
     private func requireQuiescent()throws{
+        guard try !db.hasActiveBatch() else{throw LiteError.blocked("Lotto interrotto ancora da riconciliare")}
         guard try db.pending().allSatisfy({$0.safeToInspect(currentBoot:bootSession)}) else {
             throw LiteError.blocked("Trasferimento interrotto da arresto anomalo: riavviare il Mac per garantire la terminazione di Rclone prima di riprendere")
         }
