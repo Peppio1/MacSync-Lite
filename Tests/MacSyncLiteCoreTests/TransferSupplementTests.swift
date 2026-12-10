@@ -1064,6 +1064,30 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testBatchTransportRejectsRootSymlinkWithoutLaunching() throws {
+        try lab { l in
+            let fm=FileManager.default
+            let sourceAlias=l.base.appendingPathComponent("source-alias")
+            let targetAlias=l.base.appendingPathComponent("target-alias")
+            try fm.createSymbolicLink(at:sourceAlias,withDestinationURL:l.source)
+            try fm.createSymbolicLink(at:targetAlias,withDestinationURL:l.target)
+            let batch=try RcloneNewFileBatch([.init(path:"a.jpg",size:1),.init(path:"b.jpg",size:1)])
+            let transfer=StageTransferEngine.rcloneDirect(URL(fileURLWithPath:"/usr/bin/false"))
+            var launched=false
+            for (source,target) in [(sourceAlias,l.target),(l.source,targetAlias)] {
+                XCTAssertThrowsError(try transfer.copyNewBatch(batch,sourceRoot:source,destinationRoot:target,
+                    shouldContinue:{true},launched:{launched=true},progress:{_,_ in})){error in
+                    guard let mounted=error as? MountedCopyError,case .invalidMapping=mounted else {
+                        return XCTFail("Expected invalid mapping before launch")
+                    }
+                }
+            }
+            XCTAssertFalse(launched)
+            XCTAssertTrue(try fm.contentsOfDirectory(atPath:l.target.path).isEmpty)
+            print("LITE_V015_BATCH_ROOTS symlink_rejected=true no_launch=true")
+        }
+    }
+
     func testNewFileBatchRejectsUnsafeManifest() throws {
         func manifest(_ paths:[String])throws->RcloneNewFileBatch {
             try RcloneNewFileBatch(paths.map{.init(path:$0,size:1)})
