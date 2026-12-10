@@ -994,6 +994,64 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testBatchAliasIndexReuseAndInvalidation() throws {
+        try lab { l in
+            let names=["a.jpg","b.jpg","c.jpg","d.jpg","e.jpg","f.jpg"]
+            for name in names {try write(Data([1,2,3]),name,under:l.source)}
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let boot=MutationIntent.currentBootSession()
+            let db=try SnapshotDatabase(url)
+            func record(_ path:String)throws->MutationIntent {
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:[:],bootSession:boot)
+            }
+            func retire(_ paths:[String])throws {
+                try db.markBatchQuiescent(l.pair.id)
+                for path in paths {
+                    try db.completeBatchMember(l.pair.id,path:path,entry:nil,currentBoot:boot)
+                }
+            }
+            try db.beginNewFileBatch([record("a.jpg"),record("b.jpg")])
+            XCTAssertEqual(db.batchAliasIndexBuilds,1)
+            try db.markBatchQuiescent(l.pair.id)
+            let source=try XCTUnwrap(record("a.jpg").source)
+            let stamp=SnapshotEntry(target:source,sourceProof:source)
+            try db.completeBatchMember(l.pair.id,path:"a.jpg",entry:stamp,currentBoot:boot)
+            try db.completeBatchMember(l.pair.id,path:"b.jpg",entry:nil,currentBoot:boot)
+            try db.beginNewFileBatch([record("c.jpg"),record("d.jpg")])
+            XCTAssertEqual(db.batchAliasIndexBuilds,1)
+            try retire(["c.jpg","d.jpg"])
+            // Same connection: a case-equivalent snapshot key must be
+            // rejected even when the cached index was already built.
+            try db.put(l.pair.id,"E.JPG",stamp)
+            XCTAssertThrowsError(try db.beginNewFileBatch([record("e.jpg"),record("f.jpg")]))
+            XCTAssertFalse(try db.hasActiveBatch())
+            try db.remove(l.pair.id,"E.JPG")
+            try db.beginNewFileBatch([record("e.jpg"),record("f.jpg")])
+            try retire(["e.jpg","f.jpg"])
+            let builds=db.batchAliasIndexBuilds
+            // A second SQLite connection invalidates the first index.
+            let other=try SnapshotDatabase(url)
+            try other.put(l.pair.id,"C.JPG",stamp)
+            XCTAssertThrowsError(try db.beginNewFileBatch([record("c.jpg"),record("d.jpg")]))
+            XCTAssertEqual(db.batchAliasIndexBuilds,builds+1)
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            try other.remove(l.pair.id,"C.JPG")
+            try db.beginNewFileBatch([record("c.jpg"),record("d.jpg")])
+            try retire(["c.jpg","d.jpg"])
+            XCTAssertEqual(try db.entry(l.pair.id,path:"a.jpg"),stamp)
+            XCTAssertFalse(try db.hasActiveBatch())
+            print("LITE_V015_BATCH_ALIAS_CACHE reused=true own_writes=true external_invalidated=true conflict_rejected=true")
+        }
+    }
+
     func testNewFileBatchRejectsUnsafeManifest() throws {
         func manifest(_ paths:[String])throws->RcloneNewFileBatch {
             try RcloneNewFileBatch(paths.map{.init(path:$0,size:1)})
