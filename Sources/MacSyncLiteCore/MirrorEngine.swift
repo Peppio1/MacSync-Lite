@@ -477,7 +477,7 @@ public final class MirrorEngine {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
         return x==y ? a<b : x<y
     }
-    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,protection:LiteMirrorProtection,continueOnError:Bool,onProgress:(LiteProgress)->Void,cycle:UUID?)throws->Plan {
+    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,protection:LiteMirrorProtection,continueOnError:Bool,onProgress:(LiteProgress)->Void,cycle:UUID?,observedSource:([String:FileStamp])->Void)throws->Plan {
         guard let saved=try read(config,pair),!saved.dirty else {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
@@ -485,6 +485,7 @@ public final class MirrorEngine {
         let repaired=rectifyNames ? try rectify(source,pair:pair,target:saved.entries,cancelled:cancelled,cycle:cycle) : [:]
         result.renamed+=repaired.count
         if !repaired.isEmpty { source=try scan(pair,.source,cancelled,onScan,onProgress) }
+        observedSource(source)
         try validPaths(source)
         let target=saved.entries
         var targetFold:[String:String]=[:]
@@ -722,6 +723,7 @@ public final class MirrorEngine {
         if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
         var result=MirrorResult()
         var plans:[Plan]=[]
+        var sourceTotals=ArchiveTotals(),observedSourceIDs=Set<UUID>()
         var capacities=try db.capacities()
         var activePath="",activeSource="",activeTarget=""
         do {
@@ -760,7 +762,7 @@ public final class MirrorEngine {
                         try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
                         held=[]
                     }
-                    var plan=try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,protection:protection,continueOnError:continueOnError,onProgress:onProgress,cycle:cycle)
+                    var plan=try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,protection:protection,continueOnError:continueOnError,onProgress:onProgress,cycle:cycle,observedSource:{rows in sourceTotals.add(rows);observedSourceIDs.insert(config.id)})
                     plan.heldPaths=held
                     plans.append(plan)
                 } catch {
@@ -997,6 +999,9 @@ public final class MirrorEngine {
             for plan in plans { try? db.log(plan.config.id,"interruzione","Fase: "+phase+"; verificare eventuale snapshot non confermato") }
             throw LiteError.blocked(details(phase+": "+error.localizedDescription))
         }
+        let configuredSources=configuration.filter(\.hasSource)
+        result.sourceTotalsComplete = !configuredSources.isEmpty && configuredSources.allSatisfy{observedSourceIDs.contains($0.id)}
+        if result.sourceTotalsComplete == true {result.sourceTotals=sourceTotals}
         result.destinationCapacity=capacities
         return result
     }

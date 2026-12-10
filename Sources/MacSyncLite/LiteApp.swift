@@ -383,7 +383,7 @@ private final class Cancellation: @unchecked Sendable {
                 if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
                 else if destinationOnly {value=try engine.scanDestinations(selected,cancelled:flag.isCancelled,onProgress:observe)}
                 else if audit {value=try engine.verifyArchive(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else {value=try engine.synchronize(selected,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
+                else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
             DispatchQueue.main.async {
@@ -403,7 +403,11 @@ private final class Cancellation: @unchecked Sendable {
                     else {
                         self.lastSync=now
                         self.result=value
-                        if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows;self.saveArchive()}
+                        if let totals=value.sourceTotals,value.sourceTotalsComplete==true {
+                            self.archive.source=totals;self.archive.sourceDate=now
+                        }
+                        if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows}
+                        self.saveArchive()
                         self.status=value.skippedUnstable>0 ? "Copie completate; file in modifica rimandati e cancellazioni sospese." : "Sincronizzazione completata."
                         if value.errors>0 || value.skippedFailed>0 || value.deferredDeletions>0 {
                             self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese."
@@ -987,17 +991,40 @@ private struct LiteFolderZone:View {
     }
     private func export(csv:Bool){
         let panel=NSSavePanel();panel.allowedContentTypes=[csv ? .commaSeparatedText:.plainText];panel.nameFieldStringValue="MacSync-Lite-log."+(csv ? "csv":"txt")
-        panel.message="Il registro può contenere nomi e percorsi privati. Verificalo prima di condividerlo."
+        panel.message="Il registro include i dettagli dei file, i percorsi e i motivi degli errori. Verificalo prima di condividerlo."
         guard panel.runModal() == .OK,let url=panel.url else{return}
-        func quote(_ s:String)->String {
-            // Prevent formula execution if the CSV is opened in a spreadsheet.
-            let safe=s.first.map{"=+-@\t\r\n".contains($0)} == true ? "'"+s:s
-            return "\""+safe.replacingOccurrences(of:"\"",with:"\"\"")+"\""
+        let records=filtered, directory=model.supportDirectory
+        DispatchQueue.global(qos:.utility).async {
+            let formatter=ISO8601DateFormatter()
+            let temporary=url.deletingLastPathComponent().appendingPathComponent(".macsync-export-"+UUID().uuidString)
+            do {
+                guard FileManager.default.createFile(atPath:temporary.path,contents:nil,attributes:[.posixPermissions:0o600]) else{throw CocoaError(.fileWriteUnknown)}
+                defer{try? FileManager.default.removeItem(at:temporary)}
+                let file=try FileHandle(forWritingTo:temporary)
+                defer{try? file.close()}
+                func write(_ fields:[String])throws{try file.write(contentsOf:Data(LiteLogExport.row(fields,csv:csv).utf8))}
+                if csv{try write(LiteLogExport.header)}
+                for record in records {
+                    try write([formatter.string(from:record.finished),record.level,record.kind,record.message,record.id.uuidString,"Riepilogo","","","","",""])
+                    if record.kind=="Sincronizzazione" {
+                        do {
+                            try LiteLogExport.details(stateDirectory:directory,cycle:record.id){event in
+                                let level=event.kind == .error ? "Errore":event.kind == .skipped ? "Avviso":"Completato"
+                                try write([formatter.string(from:event.at),level,event.kind.title,event.message,record.id.uuidString,"Dettaglio",event.path,event.sourceRoot,event.destinationRoot,event.renamedPath ?? "",event.bytes.map{String($0)} ?? ""])
+                            }
+                        } catch {
+                            try write([formatter.string(from:record.finished),"Avviso","Dettagli non disponibili",error.localizedDescription,record.id.uuidString,"Dettaglio","","","","",""])
+                        }
+                    }
+                }
+                try file.synchronize()
+                if FileManager.default.fileExists(atPath:url.path) {
+                    _=try FileManager.default.replaceItemAt(url,withItemAt:temporary)
+                } else{try FileManager.default.moveItem(at:temporary,to:url)}
+            } catch {DispatchQueue.main.async{exportError=error.localizedDescription}}
         }
-        let rows=filtered.map{r in [liteDate(r.finished),r.level,r.kind,r.message].map{csv ? quote($0):$0}.joined(separator:csv ? ";":" — ")}
-        do {try ((csv ? "Data e ora;Esito;Operazione;Messaggio\n":"")+rows.joined(separator:"\n")+"\n").write(to:url,atomically:true,encoding:.utf8)}
-        catch{exportError=error.localizedDescription}
     }
+
 }
 @MainActor private struct LiteConfirmationView:View {
     let item:LiteConfirmation
