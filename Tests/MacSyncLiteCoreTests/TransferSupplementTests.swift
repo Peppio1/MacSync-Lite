@@ -1061,6 +1061,146 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testActualSMBBatchConflictPreservesExistingFileAndMirror()throws {
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg","Album/c.jpg"]
+            let payload=Data(repeating:0x42,count:64*1024)
+            let previous=Data(repeating:0x11,count:64*1024)
+            let old="Album/old.jpg"
+            try write(previous,old,under:l.source)
+            do {
+                let e=try engine(l,.rclone(helper))
+                _=try e.verifyArchive([l.pair])
+                XCTAssertEqual(try sync(e,[l.pair]).copied,1)
+            }
+            try fm.removeItem(at:l.source.appendingPathComponent(old))
+            for name in names {try write(payload,name,under:l.source)}
+            // Create the conflict after both preflight checks, just before
+            // starting the actual pinned Rclone subprocess.
+            let wrapper=l.base.appendingPathComponent("batch-conflict")
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            let script="#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nif [ \"$1\" = copy ]; then\n  (set -C; printf x > \"$last/Album/b.jpg\") || exit 9\nfi\nexec '"+escaped+"' \"$@\"\n"
+            try script.write(to:wrapper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            var confirmed:FileStamp?
+            do {
+                let e=try engine(l,.rclone(wrapper))
+                e.experimentalSMBBatches=true
+                var batchReports=0
+                let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,onProgress:{p in
+                    if p.phase=="Trasferimento lotto"{batchReports+=1}
+                })
+                XCTAssertGreaterThan(batchReports,0)
+                XCTAssertEqual(result.copied,2)
+                XCTAssertGreaterThan(result.errors,0)
+                XCTAssertEqual(result.deleted,0)
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(old)),previous)
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[1])),Data([120]))
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),payload)
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[2])),payload)
+                let db=try SnapshotDatabase(url)
+                XCTAssertEqual(try db.batch(l.pair.id).map(\.path),[names[1]])
+                XCTAssertTrue(try XCTUnwrap(db.isDirty(l.pair.id)))
+                confirmed=try FileStamp(rawStat(l.target.appendingPathComponent(names[0])))
+            }
+            // Only the test/user resolves the foreign object; the engine
+            // never removes or overwrites it to force the batch to finish.
+            try fm.removeItem(at:l.target.appendingPathComponent(names[1]))
+            let e=try engine(l,.rclone(helper))
+            e.experimentalSMBBatches=true
+            let next=try sync(e,[l.pair])
+            XCTAssertEqual(next.copied,1)
+            XCTAssertEqual(next.deleted,1)
+            XCTAssertEqual(try FileStamp(rawStat(l.target.appendingPathComponent(names[0]))),confirmed)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[1])),payload)
+            XCTAssertFalse(try SnapshotDatabase(url).hasActiveBatch())
+            print("LITE_V015_BATCH_CONFLICT_SMB independent=true conflict_preserved=true old_mirror_preserved=true resume_without_recopy=true")
+        }
+    }
+
+    func testActualSMBBatchCancellationAndRestart()throws {
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg","Album/c.jpg"]
+            let payload=Data(repeating:0x34,count:64*1024)
+            for name in names {try write(payload,name,under:l.source)}
+            // Fault injector: one real Rclone copy, then a cancellable
+            // stopped-progress worker. No detached child remains on cancel.
+            let wrapper=l.base.appendingPathComponent("batch-cancel")
+            let signal=l.base.appendingPathComponent("first-copy-done")
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            let signalPath=signal.path.replacingOccurrences(of:"'",with:"'\\''")
+            let script="#!/bin/sh\nif [ \"$1\" != copy ]; then exec '"+escaped+"' \"$@\"; fi\nprev=''\nlast=''\nfor arg in \"$@\"; do prev=\"$last\"; last=\"$arg\"; done\n'"+escaped+"' copyto --config /dev/null --immutable -- \"$prev/Album/a.jpg\" \"$last/Album/a.jpg\" || exit $?\n/usr/bin/touch '"+signalPath+"'\nexec /bin/sleep 10\n"
+            try script.write(to:wrapper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            var stamp:FileStamp?
+            do {
+                let e=try engine(l,.rclone(wrapper))
+                e.experimentalSMBBatches=true
+                _=try e.verifyArchive([l.pair])
+                XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true,cancelled:{fm.fileExists(atPath:signal.path)}))
+                XCTAssertTrue(fm.fileExists(atPath:signal.path))
+                let db=try SnapshotDatabase(url)
+                let pending=try db.batch(l.pair.id)
+                XCTAssertEqual(pending.map(\.path),names)
+                XCTAssertTrue(pending.allSatisfy{$0.quiescent})
+                XCTAssertTrue(try XCTUnwrap(db.isDirty(l.pair.id)))
+                stamp=try FileStamp(rawStat(l.target.appendingPathComponent(names[0])))
+                for path in names.dropFirst(){XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(path).path))}
+            }
+            let e=try engine(l,.rclone(helper))
+            e.experimentalSMBBatches=true
+            let next=try sync(e,[l.pair])
+            XCTAssertEqual(next.recoveredOperations,1)
+            XCTAssertEqual(next.copied,3)
+            XCTAssertEqual(try FileStamp(rawStat(l.target.appendingPathComponent(names[0]))),stamp)
+            for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
+            XCTAssertFalse(try SnapshotDatabase(url).hasActiveBatch())
+            XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            print("LITE_V015_BATCH_CANCEL_SMB partial_real_copy=true stopped_worker=true journal_preserved=true resume_without_recopy=true")
+        }
+    }
+
+    func testActualSMBBatchEndToEndTiming()throws {
+        let (root,helper)=try smb()
+        let names=(0..<24).map{String(format:"Album %02d/Photo à %02d.jpg",$0/6,$0)}
+        let payload=Data(repeating:0x42,count:64*1024)
+        func measure(_ grouped:Bool)throws->Double {
+            var elapsed=0.0
+            try lab(root){l in
+                for name in names {try write(payload,name,under:l.source)}
+                let e=try engine(l,.rclone(helper))
+                e.experimentalSMBBatches=grouped
+                _=try e.verifyArchive([l.pair])
+                var sides:[MirrorEngine.ScanSide]=[]
+                var observedBatch=false
+                let start=ProcessInfo.processInfo.systemUptime
+                let result=try e.synchronize([l.pair],mirrorEnabled:true,onScan:{sides.append($0)},onProgress:{p in
+                    if p.phase=="Trasferimento lotto"{observedBatch=true}
+                })
+                elapsed=ProcessInfo.processInfo.systemUptime-start
+                XCTAssertEqual(result.copied,names.count)
+                XCTAssertEqual(result.errors,0)
+                XCTAssertEqual(observedBatch,grouped)
+                XCTAssertTrue(sides.allSatisfy{$0 == .source})
+                for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
+                XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            }
+            return elapsed
+        }
+        let single=try measure(false)
+        let grouped=try measure(true)
+        XCTAssertGreaterThan(single,0)
+        XCTAssertGreaterThan(grouped,0)
+        // Do not impose a speed threshold on shared hosted runners.
+        print("LITE_V015_BATCH_E2E_SMB files=\(names.count) bytes=\(payload.count*names.count) individual_s=\(single) grouped_s=\(grouped) speedup=\(single/grouped)")
+    }
+
     func testActualSMBBriefRclonePerformanceExperiment()throws {
         let (root,helper)=try smb()
         try briefPerformance(nil,helper:helper,label:"local")
