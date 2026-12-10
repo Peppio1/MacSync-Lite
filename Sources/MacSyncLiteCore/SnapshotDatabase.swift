@@ -109,6 +109,26 @@ final class SnapshotDatabase {
         let ids=cycles.map{"'"+$0.uuidString+"'"}.joined(separator:",")
         try exec(ids.isEmpty ? "DELETE FROM lite_event":"DELETE FROM lite_event WHERE cycle NOT IN ("+ids+")")
     }
+    /// Indexed lookups for batch acknowledgments and ancestor verification.
+    /// No decoding of the complete archive for an individual file.
+    func isDirty(_ id:UUID)throws->Bool? {
+        try statement("SELECT dirty FROM lite_pair WHERE id=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return sqlite3_column_int(s,0)==1
+        }
+    }
+    func entry(_ id:UUID,path:String)throws->SnapshotEntry? {
+        try statement("SELECT stamp FROM lite_entry WHERE pair=? AND path=?"){s in
+            try bind(id.uuidString,1,s);try bind(path,2,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return try JSONDecoder().decode(SnapshotEntry.self,from:blob(s,0))
+        }
+    }
     func read(_ id:UUID)throws->SavedPair? {
         let header:(PairBinding,Bool,Date)?=try statement("SELECT binding,dirty,verified FROM lite_pair WHERE id=?"){s in
             try bind(id.uuidString,1,s)
@@ -320,10 +340,10 @@ final class SnapshotDatabase {
         try transaction {
             var rows=try batch(id)
             guard let index=rows.firstIndex(where:{exact($0.path,path)}),
-                  let saved=try read(id),saved.dirty,
+                  try isDirty(id)==true,
                   try pending(id)==rows.first,
                   rows.allSatisfy({$0.safeToInspect(currentBoot:currentBoot)}),
-                  saved.entries[path]==nil else{throw LiteError.blocked("Esito lotto non riconciliabile")}
+                  try self.entry(id,path:path)==nil else{throw LiteError.blocked("Esito lotto non riconciliabile")}
             let intent=rows[index]
             if let entry {
                 guard let source=intent.source,entry.target.kind == .file,
