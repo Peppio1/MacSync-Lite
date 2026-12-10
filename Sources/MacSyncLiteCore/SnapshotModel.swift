@@ -77,7 +77,7 @@ public struct LiteProgress:Sendable,Equatable {
     public let bytes:Int64
     public let seconds:Double
     public let scanning:Bool
-    /// Rclone bytes per second observed during the current file, not confirmed archive bytes.
+    /// Cumulative effective copy throughput, retained between files and phases.
     public let transferBytesPerSecond:Double?
     public init(phase:String,path:String="",completed:Int=0,total:Int?=nil,bytes:Int64=0,seconds:Double=0,scanning:Bool=false,transferBytesPerSecond:Double?=nil){
         self.phase=phase;self.path=path;self.completed=completed;self.total=total;self.bytes=bytes;self.seconds=seconds;self.scanning=scanning;self.transferBytesPerSecond=transferBytesPerSecond
@@ -188,7 +188,12 @@ struct SafeParent {
     }
     func item(literal:Bool=false) throws -> FileStamp? {
         let names=try FileManager.default.contentsOfDirectory(atPath:url.path)
-        let aliases=names.filter{literal ? exact($0,name):WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(name)}
+        let aliases:[String]
+        if literal {aliases=names.filter{exact($0,name)}}
+        else {
+            let key=WindowsPathSafety.comparisonFold(name)
+            aliases=names.filter{WindowsPathSafety.comparisonFold($0)==key}
+        }
         if aliases.isEmpty {
             guard try withFD({try checkedLeaf($0)})==nil else { throw MountedCopyError.destinationConflict }
             return nil
@@ -224,7 +229,11 @@ enum LiteScanner {
     static let staging=".macsync-lite-staging"
     // The existing MacSync technical directories are never mirrored or removed.
     static func excluded(_ name:String, atRoot:Bool)->Bool {
-        name==".DS_Store" || (atRoot && [staging,".macsync-staging",".macsync-recovery"].contains(name))
+        ignoredMetadata(name) || (atRoot && [staging,".macsync-staging",".macsync-recovery"].contains(name))
+    }
+    static func ignoredMetadata(_ name:String)->Bool { name==".DS_Store" || name.hasPrefix("._") }
+    static func ignoredPath(_ path:String)->Bool {
+        path.split(separator:"/").contains{ignoredMetadata(String($0))}
     }
     /// POSIX metadata inventory adapted from the original LocalScanner.
     /// No file contents, no symlinks, no nested mounts, no silently skipped errors.

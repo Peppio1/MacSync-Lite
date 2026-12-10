@@ -165,8 +165,9 @@ public enum WindowsPathSafety {
     public static func validRelativePath(_ path: String) -> Bool {
         !path.isEmpty && path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy { validComponent(String($0)) }
     }
+    private static let comparisonLocale=Locale(identifier:"en_US_POSIX")
     public static func folded(_ name: String) -> String {
-        name.precomposedStringWithCanonicalMapping.folding(options:[.caseInsensitive],locale:Locale(identifier:"en_US_POSIX"))
+        name.precomposedStringWithCanonicalMapping.folding(options:[.caseInsensitive],locale:comparisonLocale)
     }
     /// Conservative Win32 alias detection, NOT a name conversion. Never
     /// use this key as a filesystem path or associate two distinct names.

@@ -773,7 +773,7 @@ private struct LiteFolderZone:View {
                             Divider().frame(height:12)
                             Label("Rimanente "+remaining(p),systemImage:"hourglass")
                             Divider().frame(height:12)
-                            Label("Velocità "+speed(p),systemImage:"speedometer")
+                            Label((p?.scanning == true ? "Velocità ":"Velocità media ")+speed(p),systemImage:"speedometer")
                             Spacer(minLength:0)
                         }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         if let p,!p.path.isEmpty {Label(p.path,systemImage:"folder").font(.caption).lineLimit(1).truncationMode(.middle).help(p.path)}
@@ -795,11 +795,10 @@ private struct LiteFolderZone:View {
         return "≈ "+duration(p.seconds*Double(total-p.completed)/Double(p.completed))
     }
     private func speed(_ p:LiteProgress?)->String{
-        guard let p,p.seconds>0.1 else{return "—"}
-        if p.scanning{return liteNumber(Int(Double(p.completed)/p.seconds))+" el./s"}
+        guard let p else{return "—"}
+        if p.scanning{return p.seconds>0.1 ? liteNumber(Int(Double(p.completed)/p.seconds))+" el./s":"—"}
         if let rate=p.transferBytesPerSecond{return (rate/1_000_000).formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier:"it_IT")))+" MB/s"}
-        guard p.bytes>0 else{return "—"}
-        return (Double(p.bytes)/p.seconds/1_000_000).formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier:"it_IT")))+" MB/s medi"
+        return "—"
     }
     private func liteNumber(_ n:Int)->String{
         n.formatted(.number.locale(Locale(identifier:"it_IT")))

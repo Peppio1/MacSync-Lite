@@ -1,0 +1,6 @@
+# MacSync-Lite v0.1.4 — Build 5 (candidato)
+
+- Esclusione dei nomi .DS_Store e ._* nelle scansioni sorgente/destinazione, rettifiche, conteggi e trasferimenti. Le vecchie righe di snapshot vengono rimosse localmente, non copiate né eliminate sistematicamente dal server. Le directory con tali nomi non vengono ripercorse.
+- Spostamenti tra coppie: copie prima delle eliminazioni. Se l'eliminazione non ricorsiva di una directory obsoleta fallisce, controllo della sola directory, verifica assenza sorgente e identità, pulizia dei soli metadati esclusi regolari e nuovo tentativo. Elementi sconosciuti, link e directory residue non riconosciute conservati e segnalati; una scansione destinazione può inventariare eventuali dati residui effettivi. Le altre operazioni indipendenti proseguono.
+- Velocità media cumulativa in MB/s nella fase di trasferimento, da byte confermati e campioni correnti Rclone, inclusi intervalli tra file piccoli, escludendo scansioni, creazione directory e cancellazioni. Valore mantenuto dopo il trasferimento. In caso di errore il campione non confermato viene scartato.
+- Test di regressione locali e SMB per migrazione snapshot, spostamento tra coppie, metadati e throughput. Nessuna nuova scansione completa della destinazione durante la sincronizzazione ordinaria.
