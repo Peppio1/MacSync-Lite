@@ -16,7 +16,19 @@ final class SnapshotMirrorTests:XCTestCase {
         let source=base.appendingPathComponent("source",isDirectory:true)
         let state=base.appendingPathComponent("state",isDirectory:true)
         let target=(targetRoot ?? base).appendingPathComponent("target-"+UUID().uuidString,isDirectory:true)
-        defer { try? fm.removeItem(at:target);try? fm.removeItem(at:base) }
+        // Never create or clean a network fixture on the underlying local
+        // directory after an unexpected SMB unmount.
+        if let targetRoot {
+            guard try VolumeFingerprint.read(at:targetRoot).fileSystem.lowercased()=="smbfs" else {
+                throw LiteError.blocked("Required genuine SMB fixture is not mounted")
+            }
+        }
+        defer {
+            if targetRoot == nil || (try? VolumeFingerprint.read(at:targetRoot!).fileSystem.lowercased())=="smbfs" {
+                try? fm.removeItem(at:target)
+            }
+            try? fm.removeItem(at:base)
+        }
         for directory in [source,state,target] { try fm.createDirectory(at:directory,withIntermediateDirectories:true) }
         try body(Lab(base:base,source:source,target:target,state:state,pair:MirrorPair(source:source.path,destination:target.path)))
     }
@@ -344,7 +356,10 @@ final class SnapshotMirrorTests:XCTestCase {
             let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
             let before=try XCTUnwrap(db.read(l.pair.id))
             let binding=try DirectoryBinding.read(l.target)
-            XCTAssertEqual(try run("/sbin/umount",[root.path]),0)
+            guard try run("/sbin/umount",[root.path])==0,
+                  try VolumeFingerprint.read(at:root).fileSystem.lowercased() != "smbfs" else {
+                throw LiteError.blocked("Disposable SMB unmount not confirmed")
+            }
             try write("new","new.jpg",l.source)
             try FileManager.default.removeItem(at:l.source.appendingPathComponent("old.jpg"))
             XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
@@ -352,11 +367,28 @@ final class SnapshotMirrorTests:XCTestCase {
             XCTAssertEqual(offline.entries,before.entries)
             XCTAssertEqual(offline.verifiedAt,before.verifiedAt)
             XCTAssertFalse(offline.dirty)
-            let first=try run("/sbin/mount_smbfs",["-f","0666","-d","0777","-N","//\(user)@127.0.0.1/MacSyncCI",root.path])
-            if first != 0 {
-                XCTAssertEqual(try run("/sbin/mount_smbfs",["-f","0666","-d","0777","//\(user):\(password)@127.0.0.1/MacSyncCI",root.path]),0)
+            // The disposable server/client session may need a short time
+            // to settle after unmount. Retry only the mount, never the mirror.
+            // No raw mount stderr or credential is printed.
+            var mounted=false
+            for attempt in 1...3 {
+                if (try? VolumeFingerprint.read(at:root).fileSystem.lowercased())=="smbfs" {
+                    mounted=true;break
+                }
+                let first=try run("/sbin/mount_smbfs",["-f","0666","-d","0777","-N","//\(user)@127.0.0.1/MacSyncCI",root.path])
+                var last=first
+                if first != 0,(try? VolumeFingerprint.read(at:root).fileSystem.lowercased()) != "smbfs" {
+                    last=try run("/sbin/mount_smbfs",["-f","0666","-d","0777","//\(user):\(password)@127.0.0.1/MacSyncCI",root.path])
+                }
+                if (try? VolumeFingerprint.read(at:root).fileSystem.lowercased())=="smbfs" {
+                    mounted=true;break
+                }
+                print("LITE_SMB_REMOUNT_RETRY attempt=\(attempt) exit=\(last)")
+                if attempt<3 {Thread.sleep(forTimeInterval:2)}
             }
-            XCTAssertEqual(try DirectoryBinding.read(l.target),binding)
+            guard mounted,try DirectoryBinding.read(l.target)==binding else {
+                throw LiteError.blocked("Disposable SMB remount or original directory identity not confirmed")
+            }
             let resumed=try runCycle(e,[l.pair])
             XCTAssertEqual(resumed.copied,1)
             XCTAssertEqual(resumed.deleted,1)
@@ -380,7 +412,9 @@ final class SnapshotMirrorTests:XCTestCase {
             throw XCTSkip("Disposable SMB fixture not requested")
         }
         let root=URL(fileURLWithPath:mount,isDirectory:true)
-        XCTAssertEqual(try VolumeFingerprint.read(at:root).fileSystem.lowercased(),"smbfs")
+        guard try VolumeFingerprint.read(at:root).fileSystem.lowercased()=="smbfs" else {
+            throw LiteError.blocked("Required genuine SMB fixture is not mounted")
+        }
         try lab(root){try persistentScenario($0,transfer:.rclone(URL(fileURLWithPath:executable)))}
         print("LITE_SMB_TRANSFER engine=rclone-direct snapshot_commit=per_operation")
         print("LITE_SMB_REAL passed=true")
