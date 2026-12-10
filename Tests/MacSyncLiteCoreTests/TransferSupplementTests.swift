@@ -673,6 +673,76 @@ final class TransferSupplementTests:XCTestCase {
         print("LITE_V014_METADATA_MOVE bidirectional=true unknown_preserved=true ignored_metadata=true average=true")
     }
 
+    func testLocalRcloneBatchExclusivePublication()throws {
+        guard let helper=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
+            if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1" {
+                throw LiteError.blocked("Required pinned Rclone fixture absent")
+            }
+            throw XCTSkip("Pinned Rclone fixture not requested")
+        }
+        try lab { l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg"]
+            let payload=Data(repeating:0x42,count:64*1024)
+            for path in names {try write(payload,path,under:l.source)}
+            try fm.createDirectory(at:l.target.appendingPathComponent("Album"),withIntermediateDirectories:true)
+            do {
+                let e=try engine(l,.rclone(URL(fileURLWithPath:helper)))
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let pair=try BoundPair(l.pair)
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let snapshot=try XCTUnwrap(db.read(l.pair.id)).entries
+            let ancestor=try FileStamp(rawStat(l.source.appendingPathComponent("Album")))
+            let boot=MutationIntent.currentBootSession()
+            let records=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:["Album":ancestor],bootSession:boot)
+            }
+            let scratch=pair.target.appendingPathComponent(LiteScanner.staging,isDirectory:true)
+            let workspace=scratch.appendingPathComponent(UUID().uuidString,isDirectory:true)
+            try fm.createDirectory(at:workspace,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let scratchStamp=try FileStamp(rawStat(scratch))
+            let workspaceStamp=try FileStamp(rawStat(workspace))
+            let manifest=try BatchPreflight.validate(records,pair:pair,snapshot:snapshot,check:{try pair.verify()})
+            try db.beginNewFileBatch(records)
+            let transfer=StageTransferEngine.rcloneDirect(URL(fileURLWithPath:helper))
+            try transfer.copyNewBatch(manifest,sourceRoot:pair.source,destinationRoot:workspace,
+                shouldContinue:{(try? pair.verify()) != nil},progress:{_,_ in})
+            for name in names {
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(name).path))
+                XCTAssertEqual(try Data(contentsOf:workspace.appendingPathComponent(name)),payload)
+            }
+            try db.markBatchQuiescent(l.pair.id)
+            func publish(_ record:MutationIntent)throws->SnapshotEntry {
+                try LocalBatchPublication.publish(record,pair:pair,workspace:workspace,
+                    workspaceStamp:workspaceStamp,scratchStamp:scratchStamp,snapshot:snapshot,
+                    cancelled:{false},check:{try pair.verify()})
+            }
+            let first=try publish(records[0])
+            try db.completeBatchMember(l.pair.id,path:names[0],entry:first,currentBoot:boot)
+            let foreign=Data([9,8,7])
+            try write(foreign,names[1],under:l.target)
+            XCTAssertThrowsError(try publish(records[1]))
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[1])),foreign)
+            XCTAssertEqual(try Data(contentsOf:workspace.appendingPathComponent(names[1])),payload)
+            XCTAssertEqual(try db.batch(l.pair.id).map(\.path),[names[1]])
+            try fm.removeItem(at:l.target.appendingPathComponent(names[1]))
+            let second=try publish(records[1])
+            try db.completeBatchMember(l.pair.id,path:names[1],entry:second,currentBoot:boot)
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            for name in names {
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)
+                XCTAssertFalse(fm.fileExists(atPath:workspace.appendingPathComponent(name).path))
+            }
+            XCTAssertEqual(try FileStamp(rawStat(l.target.appendingPathComponent(names[0]))),first.target)
+            print("LITE_V015_BATCH_LOCAL_PUBLICATION rclone_staging=true exclusive=true conflict_preserved=true journal_cleared=true")
+        }
+    }
+
     func testLocalRcloneMetadataMove()throws {
         guard let helper=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
             throw XCTSkip("Pinned Rclone fixture not requested")
