@@ -494,14 +494,23 @@ public final class MirrorEngine {
         guard let saved=try read(config,pair),!saved.dirty else {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
+        // Drop legacy metadata rows locally only, after pending recovery.
+        // Never schedule their deletion as ordinary mirror operations.
+        let ignored=saved.entries.keys.filter{LiteScanner.ignoredPath($0)}
+        let unresolved=try db.deferred(config.id)
+        guard !unresolved.contains(where:{LiteScanner.ignoredPath($0.path)}) else {
+            throw LiteError.blocked("Metadati esclusi con esito precedente incerto: eseguire Scansione destinazione")
+        }
+        for path in ignored {try db.remove(config.id,path)}
+        let filteredTarget=saved.entries.filter{!LiteScanner.ignoredPath($0.key)}
         var source=try scan(pair,.source,cancelled,onScan,onProgress)
-        let repaired=rectifyNames ? try rectify(source,pair:pair,target:saved.entries,cancelled:cancelled,cycle:cycle) : [:]
+        let repaired=rectifyNames ? try rectify(source,pair:pair,target:filteredTarget,cancelled:cancelled,cycle:cycle) : [:]
         result.renamed+=repaired.count
         if !repaired.isEmpty { source=try scan(pair,.source,cancelled,onScan,onProgress) }
         observedSource(source)
         try validPaths(source)
         let actualSource=source
-        let target=saved.entries
+        let target=filteredTarget
         var targetFold:[String:[String]]=[:]
         for path in target.keys {
             targetFold[WindowsPathSafety.folded(path),default:[]].append(path)
@@ -732,17 +741,59 @@ public final class MirrorEngine {
             }
         }
         guard try parent.item(literal:literal)==actual else{throw MountedCopyError.destinationChanging}
-        if let direct=smbTransfer(p),!literal {
-            try direct.pathOperation(actual.kind == .directory ? "rmdir":"deletefile",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() },diagnostic:diagnostic)
-        } else {
-            // Exact literal cleanup matches the old MacSync approach. Never
-            // use recursive removal, and never fall back to native copying.
-            try parent.withFD{fd in
-                guard try parent.checkedLeaf(fd)==actual else{throw MountedCopyError.destinationChanging}
-                guard parent.name.withCString({unlinkat(fd,$0,actual.kind == .directory ? AT_REMOVEDIR:0)})==0 else{
-                    throw MountedCopyError.copyFailed(Int(errno))
+        func remove(_ access:SafeParent,_ stamp:FileStamp,_ exactName:Bool)throws {
+            if let direct=smbTransfer(p),!exactName {
+                try direct.pathOperation(stamp.kind == .directory ? "rmdir":"deletefile",url:access.url.appendingPathComponent(access.name),shouldContinue:{ !cancelled() },diagnostic:diagnostic)
+            } else {
+                try access.withFD{fd in
+                    guard try access.checkedLeaf(fd)==stamp else{throw MountedCopyError.destinationChanging}
+                    guard access.name.withCString({unlinkat(fd,$0,stamp.kind == .directory ? AT_REMOVEDIR:0)})==0 else{
+                        throw MountedCopyError.copyFailed(Int(errno))
+                    }
                 }
             }
+        }
+        do {try remove(parent,actual,literal)}
+        catch {
+            // Only a failed directory removal permits a targeted inspection.
+            // Never recurse into an unknown directory or delete unknown data.
+            guard actual.kind == .directory,!cancelled() else{throw error}
+            try check(p,cancelled);try absent()
+            guard let current=try parent.item(literal:literal) else{return}
+            guard current.sameObject(actual) else{throw MountedCopyError.destinationChanging}
+            let folder=parent.url.appendingPathComponent(parent.name,isDirectory:true)
+            let names=try FileManager.default.contentsOfDirectory(atPath:folder.path)
+            let unknown=names.filter{!LiteScanner.ignoredMetadata($0)}
+            guard unknown.isEmpty else{
+                throw LiteError.blocked("Cartella non vuota: \(unknown.count) elementi residui non inventariati; conservati. Eseguire Scansione destinazione.")
+            }
+            // Preflight every residual entry before removing any. Only
+            // regular files with exact excluded names may be cleaned.
+            var residuals:[(SafeParent,FileStamp)]=[]
+            for name in names {
+                try check(p,cancelled);try absent()
+                let child=SafeParent(url:folder,name:name,device:p.targetDevice,stamp:current)
+                guard let stamp=try child.item(literal:true),stamp.kind == .file else{
+                    throw LiteError.blocked("Cartella non vuota: metadato residuo non regolare; conservato")
+                }
+                residuals.append((child,stamp))
+            }
+            for (child,stamp) in residuals {
+                try check(p,cancelled);try absent()
+                guard let directory=try parent.item(literal:literal),directory.sameObject(actual),
+                      try child.item(literal:true)==stamp else{throw MountedCopyError.destinationChanging}
+                // On SMB use the same direct engine, unless a literal legacy
+                // path cannot safely be passed to its parser.
+                try remove(child,stamp,literal || !WindowsPathSafety.validComponent(child.name))
+                guard try child.item(literal:true)==nil else{throw MountedCopyError.destinationChanging}
+            }
+            try check(p,cancelled);try absent()
+            guard let refreshed=try parent.item(literal:literal),refreshed.sameObject(actual) else{throw MountedCopyError.destinationChanging}
+            guard try FileManager.default.contentsOfDirectory(atPath:folder.path).isEmpty else{
+                throw LiteError.blocked("Cartella non vuota dopo la pulizia; nuovi elementi conservati")
+            }
+            do {try remove(parent,refreshed,literal)}
+            catch {throw LiteError.blocked("Eliminazione cartella non riuscita dopo controllo mirato: "+error.localizedDescription)}
         }
         try check(p,cancelled)
         guard try parent.item(literal:literal)==nil else{throw MountedCopyError.destinationChanging}
@@ -882,6 +933,7 @@ public final class MirrorEngine {
         let total=plans.reduce(0){$0+$1.directories.count+$1.copies.count+(allowDeletes ? $1.deletes.count:0)}
         let started=ProcessInfo.processInfo.systemUptime
         var completed=0,bytes:Int64=0
+        var average=CopyAverage()
         var lastReport:Double=0
         var diagnostics:[String]=[]
         func observeDiagnostic(_ level:SyncLogLevel,_ message:String){
@@ -890,11 +942,11 @@ public final class MirrorEngine {
             if diagnostics.count<12 && !diagnostics.contains(message){diagnostics.append(message)}
         }
         func details(_ prefix:String="")->String{([prefix]+diagnostics).filter{!$0.isEmpty}.joined(separator:" · ")}
-        func report(_ label:String,_ path:String,force:Bool=false,rate:Double?=nil){
+        func report(_ label:String,_ path:String,force:Bool=false){
             let now=ProcessInfo.processInfo.systemUptime
             guard force || now-lastReport>=0.5 else{return}
             lastReport=now
-            onProgress(LiteProgress(phase:label,path:path,completed:completed,total:total,bytes:bytes,seconds:now-started,transferBytesPerSecond:rate))
+            onProgress(LiteProgress(phase:label,path:path,completed:completed,total:total,bytes:bytes,seconds:now-started,transferBytesPerSecond:average.rate(at:now)))
         }
         var blockedPairs=Set<UUID>()
         func skipped(_ plan:Plan,_ path:String,_ message:String)throws {
@@ -909,7 +961,8 @@ public final class MirrorEngine {
             try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
             result.errors+=1;completed+=1
             if phase != "cancellazione" {plan.incompleteCopies.insert(path)}
-            if let detail=event(.error,plan,path,message:details(phase+": "+error.localizedDescription)){try db.appendEvent(detail)}
+            if phase == "trasferimento file" {average.failFile()}
+            if let detail=event(.error,plan,path,message:details(phase+": "+(phase=="cancellazione" ? "Eliminazione non riuscita: ":"")+error.localizedDescription)){try db.appendEvent(detail)}
             if let id=activeIntent {
                 try db.markQuiescent(id)
                 do {
@@ -961,17 +1014,15 @@ public final class MirrorEngine {
                     do {
                     diagnostics.removeAll(keepingCapacity:true)
                     phase="trasferimento file"
+                    average.begin(at:ProcessInfo.processInfo.systemUptime)
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                     report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path)
                     let incoming=plan.source[path]!.size,previous=plan.target[path]?.target.size ?? 0
                     try check(plan.pair,cancelled);try begin(plan,path,.copy,amount:DestinationCapacity.charge(size:incoming))
                     let displayPath=plan.pair.source.lastPathComponent+"/"+path
-                    var lastSampleBytes:Int64=0,lastSampleSeconds:Double=0
-                    let copied=try copy(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic,progress:{ sampleBytes,sampleSeconds in
-                        guard sampleSeconds>lastSampleSeconds,sampleBytes>=lastSampleBytes else{return}
-                        let rate=Double(sampleBytes-lastSampleBytes)/(sampleSeconds-lastSampleSeconds)
-                        lastSampleBytes=sampleBytes;lastSampleSeconds=sampleSeconds
-                        if rate.isFinite && rate>=0 {report("Trasferimento file",displayPath,rate:rate)}
+                    let copied=try copy(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic,progress:{ sampleBytes,_ in
+                        average.sample(sampleBytes,limit:incoming)
+                        report("Trasferimento file",displayPath)
                     })
                     let v=plan.pair.binding.target.volume
                     try DestinationCapacity.releaseReplacement(&capacities,key:DestinationCapacity.key(for:v),network:v.isNetworkVolume,incoming:incoming,previous:previous)
@@ -981,11 +1032,12 @@ public final class MirrorEngine {
                     else {result.updatedFiles+=1}
                     plan.target[path]=copied
                     result.copied+=1;completed+=1;bytes+=max(0,copied.target.size)
-                    // Clear a live rate promptly; small files without a sample
-                    // keep the normal throttling instead of flooding the UI.
-                    report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path,force:lastSampleSeconds>0)
+                    average.finishFile(copied.target.size)
+                    report("Trasferimento file",displayPath,force:result.copied==1)
                     } catch {try handle(error,plan:&plan,path:path)}
                 }
+                average.end(at:ProcessInfo.processInfo.systemUptime)
+                report("Trasferimenti completati","",force:true)
                 plans[index]=plan
             }
             // Preserve a previous copy if a potentially corresponding new
