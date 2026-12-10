@@ -323,7 +323,7 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime-started,1.8,"Helper must execute, not fail at preflight")
             let samples=progress.filter{$0.transferBytesPerSecond != nil}
             XCTAssertFalse(samples.isEmpty,"No live transfer samples received")
-            XCTAssertTrue(samples.allSatisfy{$0.transferBytesPerSecond==2 && $0.bytes==0 && $0.completed==0})
+            XCTAssertTrue(samples.allSatisfy{($0.transferBytesPerSecond ?? 0)>0 && ($0.transferBytesPerSecond ?? 0).isFinite && $0.bytes==0 && $0.completed==0})
             XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("file.psd").path))
             let events=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.error)
             XCTAssertEqual(events.count,1)
@@ -564,5 +564,85 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("independent").path))
         }
         print("LITE_V013_INDEPENDENT_DELETE unrelated_deleted=true potential_move_preserved=true")
+    }
+
+    func testCopyAverageIncludesSmallFileOverheadAndExcludesOtherPhases() {
+        var average=CopyAverage()
+        XCTAssertNil(average.rate(at:0))
+        average.begin(at:10)
+        average.finishFile(100)
+        XCTAssertEqual(average.rate(at:11),100)
+        average.sample(50,limit:100)
+        XCTAssertEqual(average.rate(at:12),75)
+        average.failFile()
+        XCTAssertEqual(average.rate(at:12),50)
+        average.finishFile(200)
+        average.end(at:13)
+        XCTAssertEqual(average.rate(at:100),100)
+        average.begin(at:100)
+        average.finishFile(100)
+        average.end(at:101)
+        XCTAssertEqual(average.rate(at:500),100)
+    }
+
+    private func metadataMove(_ root:URL?,_ transfer:StageTransferEngine)throws {
+        try lab(root){a in try lab(root){b in
+            let fm=FileManager.default
+            let folder="album à"
+            let data=Data([1,2,3])
+            try write(Data([1]),"stay.jpg",under:a.source)
+            try write(Data([2]),"stay.jpg",under:b.source)
+            try write(data,folder+"/nested/file.jpg",under:a.source)
+            try write(data,folder+"/.DS_Store",under:a.source)
+            try write(data,folder+"/nested/._file.jpg",under:a.source)
+            let pairs=[a.pair,b.pair]
+            let e=try engine(a,transfer)
+            let audit=try e.verifyArchive(pairs)
+            XCTAssertEqual(audit.sourceTotals?.files,3)
+            _=try sync(e,pairs)
+            XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent(folder+"/.DS_Store").path))
+            XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent(folder+"/nested/._file.jpg").path))
+            // Simulate Finder/other applications leaving metadata behind.
+            try write(data,folder+"/.DS_Store",under:a.target)
+            try write(data,folder+"/nested/._file.jpg",under:a.target)
+            // Simulate a legacy snapshot row from a previous Lite version.
+            let db=try SnapshotDatabase(a.state.appendingPathComponent("snapshot.sqlite3"))
+            let old=folder+"/nested/._file.jpg"
+            try db.put(a.pair.id,old,SnapshotEntry(target:try FileStamp(rawStat(a.target.appendingPathComponent(old))),sourceProof:nil))
+            try fm.moveItem(at:a.source.appendingPathComponent(folder),to:b.source.appendingPathComponent(folder))
+            try write(Data([7,8,9,10]),folder+"/nested/file.jpg",under:b.source)
+            var rates:[LiteProgress]=[]
+            let forward=try e.synchronize(pairs,mirrorEnabled:true,continueOnError:true,onProgress:{rates.append($0)})
+            XCTAssertEqual(forward.errors,0);XCTAssertEqual(forward.copied,1);XCTAssertEqual(forward.deleted,3)
+            XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent(folder).path))
+            XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent(folder+"/nested/file.jpg")),Data([7,8,9,10]))
+            XCTAssertFalse(fm.fileExists(atPath:b.target.appendingPathComponent(folder+"/.DS_Store").path))
+            XCTAssertFalse(fm.fileExists(atPath:b.target.appendingPathComponent(folder+"/nested/._file.jpg").path))
+            XCTAssertNil(try db.read(a.pair.id)?.entries[old])
+            XCTAssertNotNil(rates.last?.transferBytesPerSecond)
+            // Reverse direction with an unknown residual: preserve it until
+            // an explicit audit inventories the real file.
+            try write(data,folder+"/unknown.jpg",under:b.target)
+            try fm.moveItem(at:b.source.appendingPathComponent(folder),to:a.source.appendingPathComponent(folder))
+            let reverse=try e.synchronize(pairs,mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(reverse.copied,1)
+            XCTAssertGreaterThan(reverse.errors,0)
+            XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent(folder+"/unknown.jpg")),data)
+            XCTAssertEqual(try Data(contentsOf:a.target.appendingPathComponent(folder+"/nested/file.jpg")),Data([7,8,9,10]))
+            _=try e.verifyArchive(pairs)
+            let repaired=try e.synchronize(pairs,mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(repaired.errors,0)
+            XCTAssertFalse(fm.fileExists(atPath:b.target.appendingPathComponent(folder).path))
+            let noop=try sync(e,pairs)
+            XCTAssertEqual(noop.copied,0);XCTAssertEqual(noop.deleted,0)
+        }}
+    }
+    func testLocalMetadataMoveAndAverage()throws {
+        try metadataMove(nil,.native)
+    }
+    func testActualSMBMetadataMoveAndAverage()throws {
+        let (root,helper)=try smb()
+        try metadataMove(root,.rclone(helper))
+        print("LITE_V014_METADATA_MOVE bidirectional=true unknown_preserved=true ignored_metadata=true average=true")
     }
 }

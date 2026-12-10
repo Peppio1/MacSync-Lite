@@ -795,8 +795,8 @@ private struct LiteFolderZone:View {
         return "≈ "+duration(p.seconds*Double(total-p.completed)/Double(p.completed))
     }
     private func speed(_ p:LiteProgress?)->String{
-        guard let p,p.seconds>0.1 else{return "—"}
-        if p.scanning{return liteNumber(Int(Double(p.completed)/p.seconds))+" el./s"}
+        guard let p else{return "—"}
+        if p.scanning{return p.seconds>0.1 ? liteNumber(Int(Double(p.completed)/p.seconds))+" el./s":"—"}
         if let rate=p.transferBytesPerSecond{return (rate/1_000_000).formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier:"it_IT")))+" MB/s"}
         return "—"
     }

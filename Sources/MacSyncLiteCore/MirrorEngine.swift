@@ -759,7 +759,7 @@ public final class MirrorEngine {
             // Never recurse into an unknown directory or delete unknown data.
             guard actual.kind == .directory,!cancelled() else{throw error}
             try check(p,cancelled);try absent()
-            guard let current=try parent.item(literal:literal) else{return}
+            guard let current=try parent.item(literal:literal) else{try check(p,cancelled);return}
             guard current.sameObject(actual) else{throw MountedCopyError.destinationChanging}
             let folder=parent.url.appendingPathComponent(parent.name,isDirectory:true)
             let names=try FileManager.default.contentsOfDirectory(atPath:folder.path)
@@ -942,6 +942,13 @@ public final class MirrorEngine {
             if diagnostics.count<12 && !diagnostics.contains(message){diagnostics.append(message)}
         }
         func details(_ prefix:String="")->String{([prefix]+diagnostics).filter{!$0.isEmpty}.joined(separator:" · ")}
+        func deletionError(_ error:Error)->String {
+            if let error=error as? MountedCopyError,case .copyFailed(let code)=error {
+                if code==Int(ENOTEMPTY) {return "Eliminazione non riuscita: cartella non vuota (codice \(code))"}
+                return "Eliminazione non riuscita (codice filesystem: \(code))"
+            }
+            return error.localizedDescription
+        }
         func report(_ label:String,_ path:String,force:Bool=false){
             let now=ProcessInfo.processInfo.systemUptime
             guard force || now-lastReport>=0.5 else{return}
@@ -962,11 +969,11 @@ public final class MirrorEngine {
             result.errors+=1;completed+=1
             if phase != "cancellazione" {plan.incompleteCopies.insert(path)}
             if phase == "trasferimento file" {average.failFile()}
-            if let detail=event(.error,plan,path,message:details(phase+": "+(phase=="cancellazione" ? "Eliminazione non riuscita: ":"")+error.localizedDescription)){try db.appendEvent(detail)}
+            if let detail=event(.error,plan,path,message:details(phase+": "+(phase=="cancellazione" ? deletionError(error):error.localizedDescription))){try db.appendEvent(detail)}
             if let id=activeIntent {
                 try db.markQuiescent(id)
                 do {
-                    try recover(plan.config,plan.pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
+                    try recover(plan.config,plan.pair,cancelled:cancelled,onProgress:{p in report(p.phase,p.path,force:true)},cycle:cycle,result:&result)
                     if let saved=try read(plan.config,plan.pair),!saved.dirty {plan.target=saved.entries}
                     else {blockedPairs.insert(plan.config.id)}
                 } catch {
