@@ -185,14 +185,34 @@ final class SnapshotDatabase {
             try bind(JSONEncoder().encode(values),1,s);try done(s)
         }
     }
+    /// An older executable cannot decode this deliberately incompatible
+    /// legacy-pending payload. It therefore fails closed instead of silently
+    /// clearing the first member and ignoring the rest of an in-flight batch.
+    /// No format change is made to ordinary single-file pending records.
+    private func batchGuard(_ id:UUID)->Data {
+        Data(("MACSYNC-LITE-BATCH-V1:"+id.uuidString).utf8)
+    }
+    private func decodePending(_ id:UUID,_ data:Data)throws->MutationIntent {
+        let rows=try batch(id)
+        if let first=rows.first {
+            guard data==batchGuard(id) else{
+                throw LiteError.blocked("Protezione journal lotto non coerente")
+            }
+            return first
+        }
+        let intent=try JSONDecoder().decode(MutationIntent.self,from:data)
+        guard intent.pair==id else{throw LiteError.blocked("Journal operazione non coerente")}
+        return intent
+    }
     func pending()throws->[MutationIntent] {
-        try statement("SELECT payload FROM lite_pending"){s in
+        try statement("SELECT pair,payload FROM lite_pending"){s in
             var rows:[MutationIntent]=[]
             while true{
                 let rc=sqlite3_step(s)
                 if rc==SQLITE_DONE{return rows}
-                guard rc==SQLITE_ROW else{throw failure()}
-                rows.append(try JSONDecoder().decode(MutationIntent.self,from:blob(s,0)))
+                guard rc==SQLITE_ROW,let raw=sqlite3_column_text(s,0),
+                      let id=UUID(uuidString:String(cString:raw)) else{throw failure()}
+                rows.append(try decodePending(id,blob(s,1)))
             }
         }
     }
@@ -202,13 +222,16 @@ final class SnapshotDatabase {
             let rc=sqlite3_step(s)
             if rc==SQLITE_DONE{return nil}
             guard rc==SQLITE_ROW else{throw failure()}
-            return try JSONDecoder().decode(MutationIntent.self,from:blob(s,0))
+            return try decodePending(id,blob(s,0))
+        }
+    }
+    private func storePendingPayload(_ id:UUID,_ data:Data)throws {
+        try statement("INSERT OR REPLACE INTO lite_pending(pair,payload) VALUES(?,?)"){s in
+            try bind(id.uuidString,1,s);try bind(data,2,s);try done(s)
         }
     }
     private func storePending(_ intent:MutationIntent)throws {
-        try statement("INSERT OR REPLACE INTO lite_pending(pair,payload) VALUES(?,?)"){s in
-            try bind(intent.pair.uuidString,1,s);try bind(JSONEncoder().encode(intent),2,s);try done(s)
-        }
+        try storePendingPayload(intent.pair,JSONEncoder().encode(intent))
     }
     private func clearPending(_ id:UUID)throws{
         try statement("DELETE FROM lite_pending WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
@@ -255,8 +278,8 @@ final class SnapshotDatabase {
         }
     }
     /// Durable in-flight batch only, not a queue of future sync events.
-    /// The legacy pending row mirrors the first outstanding member; dirty
-    /// stays true until every member is individually reconciled.
+    /// The legacy pending row is a fail-closed guard for older binaries;
+    /// the current reader exposes the first member and dirty remains true.
     func batch(_ id:UUID)throws->[MutationIntent] {
         try statement("SELECT payload FROM lite_batch WHERE pair=?"){s in
             try bind(id.uuidString,1,s)
@@ -287,7 +310,7 @@ final class SnapshotDatabase {
             try statement("INSERT OR REPLACE INTO lite_batch(pair,payload) VALUES(?,?)"){s in
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(rows),2,s);try done(s)
             }
-            try storePending(rows[0])
+            try storePendingPayload(id,batchGuard(id))
             try dirty(id,true)
         }
     }
