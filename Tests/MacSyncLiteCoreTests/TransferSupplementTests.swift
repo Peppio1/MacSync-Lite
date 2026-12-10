@@ -1015,6 +1015,52 @@ final class TransferSupplementTests:XCTestCase {
         print("LITE_V015_BATCH_MANIFEST bounded=true literal=true aliases_rejected=true metadata_rejected=true")
     }
 
+    func testActualSMBOptInBatchMirrorIntegration()throws {
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let names=(0..<8).map{"Album/Foto à \($0).jpg"}
+            let payload=Data(repeating:0x42,count:64*1024)
+            for name in names {try write(payload,name,under:l.source)}
+            try write(payload,"Album/.DS_Store",under:l.source)
+            try write(payload,"Album/._metadata",under:l.source)
+            let e=try engine(l,.rclone(helper))
+            e.experimentalSMBBatches=true
+            _=try e.verifyArchive([l.pair])
+            let cycle=UUID()
+            var sides:[MirrorEngine.ScanSide]=[]
+            var batchReports=0
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,onScan:{sides.append($0)},onProgress:{p in
+                if p.phase=="Trasferimento lotto"{batchReports+=1}
+            },cycle:cycle)
+            XCTAssertGreaterThan(batchReports,0)
+            XCTAssertEqual(result.copied,names.count)
+            XCTAssertEqual(result.newFiles,names.count)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertFalse(sides.isEmpty)
+            XCTAssertTrue(sides.allSatisfy{$0 == .source})
+            for name in names {
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)
+            }
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertNil(try db.pending(l.pair.id))
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            let events=try db.events(cycle:cycle,kind:.new,query:"",offset:0,limit:30)
+            XCTAssertEqual(Set(events.filter{$0.bytes != nil}.map(\.path)),Set(names))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("Album/.DS_Store").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("Album/._metadata").path))
+            XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            let changed=Data([9,8,7])
+            try write(changed,names[0],under:l.source)
+            let delta=try sync(e,[l.pair])
+            XCTAssertEqual(delta.updatedFiles,1)
+            XCTAssertEqual(delta.newFiles,0)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),changed)
+            XCTAssertFalse(try db.hasActiveBatch())
+            print("LITE_V015_BATCH_MIRROR_SMB actual=true journal_cleared=true history=true no_destination_scan=true no_recopy=true update_individual=true")
+        }
+    }
+
     func testActualSMBBriefRclonePerformanceExperiment()throws {
         let (root,helper)=try smb()
         try briefPerformance(nil,helper:helper,label:"local")
