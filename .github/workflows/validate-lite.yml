@@ -79,9 +79,8 @@ jobs:
       - name: Validate actual SMB transfers and persistent snapshot
         run: |
           set -o pipefail
-          swift test --filter 'SnapshotMirrorTests/testActualSMB|TransferSupplementTests' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
+          swift test --filter 'SnapshotMirrorTests/testActualSMBAndRclonePersistentDelta|TransferSupplementTests' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_SMB_REAL passed=true' "$RUNNER_TEMP/lite-smb.log"
-          grep -F 'LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_TARGETED_RECOVERY_SMB published_verified=true no_recopy=true no_destination_scan=true divergence_blocked=true capacity_preserved=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_TARGETED_RECOVERY_LOCAL directory=true deletion=true unknown_process_blocked=true boot_identity=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_CAPACITY_POLICY reserve_15=true peak_copy=true shared_volume=true persistent=true source_scan_unchanged=true' "$RUNNER_TEMP/lite-smb.log"
@@ -118,6 +117,13 @@ jobs:
           MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
           grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
           grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
+      - name: Validate physical SMB unmount and remount separately
+        # Run last: a failed mount must not turn later SMB tests into APFS
+        # tests. A successful remount and original binding are still mandatory.
+        run: |
+          set -euo pipefail
+          swift test --filter 'SnapshotMirrorTests/testActualSMBRemountPreservesSnapshot' 2>&1 | tee "$RUNNER_TEMP/lite-remount.log"
+          grep -F 'LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false' "$RUNNER_TEMP/lite-remount.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
