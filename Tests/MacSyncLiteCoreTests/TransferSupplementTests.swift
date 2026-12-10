@@ -27,6 +27,18 @@ final class TransferSupplementTests:XCTestCase {
     private func engine(_ l:Lab,_ transfer:StageTransferEngine)throws->MirrorEngine {
         try MirrorEngine(stateDirectory:l.state,transfer:transfer,minimumStableAge:0)
     }
+    // Only the disposable local fixture receives a synthetic estimate.
+    // The shared hosted runner may legitimately be below the 15% reserve.
+    // Check actual free space before substituting the isolated test budget.
+    // The real SMB budget and dedicated production capacity tests stay intact.
+    private func localFixtureBudget(_ l:Lab)throws {
+        let volume=try VolumeFingerprint.read(at:l.target)
+        guard !volume.isNetworkVolume else{return}
+        let measured=try XCTUnwrap(DestinationCapacity.measure(root:l.target,volume:volume))
+        guard measured.measuredFreeBytes>=100_000_000 else{throw LiteError.blocked("Local test fixture needs at least 100 MB of real free space")}
+        let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+        try db.saveCapacities([DestinationCapacity(key:DestinationCapacity.key(for:volume),network:false,volume:"disposable-local-test",totalBytes:100_000_000,measuredFreeBytes:90_000_000,estimatedFreeBytes:90_000_000,measuredAt:Date())])
+    }
     private func sync(_ e:MirrorEngine,_ pairs:[MirrorPair],cycle:UUID?=nil)throws->MirrorResult{
         var sides:[MirrorEngine.ScanSide]=[]
         let result=try e.synchronize(pairs,mirrorEnabled:true,onScan:{sides.append($0)},cycle:cycle)
@@ -599,6 +611,7 @@ final class TransferSupplementTests:XCTestCase {
             let e=try engine(a,transfer)
             let audit=try e.verifyArchive(pairs)
             XCTAssertEqual(audit.sourceTotals?.files,3)
+            if root==nil {try localFixtureBudget(a)}
             _=try sync(e,pairs)
             XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent(folder+"/.DS_Store").path))
             XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent(folder+"/nested/._file.jpg").path))
@@ -630,6 +643,7 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent(folder+"/unknown.jpg")),data)
             XCTAssertEqual(try Data(contentsOf:a.target.appendingPathComponent(folder+"/nested/file.jpg")),Data([7,8,9,10]))
             _=try e.verifyArchive(pairs)
+            if root==nil {try localFixtureBudget(a)}
             let repaired=try e.synchronize(pairs,mirrorEnabled:true,continueOnError:true)
             XCTAssertEqual(repaired.errors,0)
             XCTAssertFalse(fm.fileExists(atPath:b.target.appendingPathComponent(folder).path))
@@ -671,6 +685,7 @@ final class TransferSupplementTests:XCTestCase {
             start=clock()
             _=try e.verifyArchive([l.pair])
             let auditSeconds=clock()-start
+            if root==nil {try localFixtureBudget(l)}
             var sides:[MirrorEngine.ScanSide]=[]
             var last:LiteProgress?
             start=clock()

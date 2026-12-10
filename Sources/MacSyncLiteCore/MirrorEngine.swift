@@ -113,13 +113,16 @@ public final class MirrorEngine {
     /// Validate destination-compatible exact spellings and reject ambiguous paths.
     private func validPaths(_ entries:[String:FileStamp])throws {
         var folds=Set<String>()
-        var components:[String:Bool]=[:]
+        // Swift String equality is canonical, but Windows component length
+        // is counted in UTF-16. Cache exact UTF-8 spellings, not canonical keys.
+        var components:[Data:Bool]=[:]
         for path in entries.keys {
             let valid = !path.isEmpty && path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy{part in
                 let name=String(part)
-                if let cached=components[name] {return cached}
+                let key=Data(name.utf8)
+                if let cached=components[key] {return cached}
                 let value=WindowsPathSafety.validComponent(name)
-                components[name]=value;return value
+                components[key]=value;return value
             }
             guard valid,folds.insert(WindowsPathSafety.comparisonFold(path)).inserted else {
                 throw LiteError.blocked("Nome incompatibile o ambiguo: "+path)
