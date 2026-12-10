@@ -10,6 +10,28 @@ struct SavedPair {
 final class SnapshotDatabase {
     private var db:OpaquePointer?
     private var batchSchemaAvailable=false
+    // Connection-local index, derived from a fully decoded snapshot.
+    // Other SQLite connections invalidate it through PRAGMA data_version.
+    private final class BatchAliasIndex {
+        var canonical=Set<String>()
+        var folded:[String:Int]=[:]
+        func insert(_ path:String)->Bool {
+            guard canonical.insert(path).inserted else{return false}
+            folded[WindowsPathSafety.comparisonFold(path),default:0]+=1
+            return true
+        }
+        func remove(_ path:String)->Bool {
+            guard canonical.remove(path) != nil else{return false}
+            let key=WindowsPathSafety.comparisonFold(path)
+            guard let count=folded[key],count>0 else{return false}
+            if count==1{folded.removeValue(forKey:key)}
+            else{folded[key]=count-1}
+            return true
+        }
+    }
+    private var batchAliases:[UUID:BatchAliasIndex]=[:]
+    private var batchAliasVersion:Int64?
+    private(set) var batchAliasIndexBuilds=0
     private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
     init(_ url:URL,readOnly:Bool=false) throws {
         var handle:OpaquePointer?
@@ -71,7 +93,7 @@ final class SnapshotDatabase {
     private func transaction(_ work:()throws->Void)throws {
         try exec("BEGIN IMMEDIATE")
         do { try work();try exec("COMMIT") }
-        catch { try? exec("ROLLBACK");throw error }
+        catch { try? exec("ROLLBACK");batchAliases.removeAll();batchAliasVersion=nil;throw error }
     }
     func binding(_ id:UUID)throws->PairBinding? {
         try statement("SELECT binding FROM lite_pair WHERE id=?"){s in
@@ -163,6 +185,7 @@ final class SnapshotDatabase {
         return SavedPair(binding:header.0,dirty:header.1,verifiedAt:header.2,entries:entries)
     }
     func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry])throws {
+        batchAliases.removeValue(forKey:id)
         try transaction {
             try requireNoBatch(id)
             try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
@@ -328,6 +351,27 @@ final class SnapshotDatabase {
     }
     /// Reserve capacity and persist ALL intents in a single FULL transaction
     /// before launching Rclone. No filesystem mutation is performed here.
+    private func batchAliasIndex(_ id:UUID)throws->BatchAliasIndex {
+        let version:Int64=try statement("PRAGMA data_version"){s in
+            guard sqlite3_step(s)==SQLITE_ROW else{throw failure()}
+            return sqlite3_column_int64(s,0)
+        }
+        if batchAliasVersion != version{
+            batchAliases.removeAll()
+            batchAliasVersion=version
+        }
+        if let index=batchAliases[id]{return index}
+        guard let saved=try read(id),!saved.dirty else{
+            throw LiteError.blocked("Snapshot non disponibile per il lotto")
+        }
+        let index=BatchAliasIndex()
+        for path in saved.entries.keys {
+            guard index.insert(path) else{throw LiteError.blocked("Snapshot con nomi Unicode equivalenti")}
+        }
+        batchAliases[id]=index
+        batchAliasIndexBuilds+=1
+        return index
+    }
     func beginNewFileBatch(_ intents:[MutationIntent])throws {
         guard let first=intents.first else{throw MountedCopyError.invalidMapping}
         let id=first.pair
@@ -343,15 +387,16 @@ final class SnapshotDatabase {
         try transaction {
             try requireNoBatch(id)
             guard try pending(id)==nil,try deferred(id).isEmpty,
-                  let saved=try read(id),!saved.dirty else {
+                  let binding=try binding(id),try isDirty(id)==false else {
                 throw LiteError.blocked("Snapshot o operazioni precedenti non riconciliati")
             }
-            let existing=Set(saved.entries.keys.map{WindowsPathSafety.comparisonFold($0)})
-            guard manifest.items.allSatisfy({!existing.contains(WindowsPathSafety.comparisonFold($0.path))}) else {
-                throw MountedCopyError.destinationConflict
+            let index=try batchAliasIndex(id)
+            for item in manifest.items {
+                guard index.folded[WindowsPathSafety.comparisonFold(item.path)]==nil,
+                      try entry(id,path:item.path)==nil else{throw MountedCopyError.destinationConflict}
             }
             var budget=try capacities()
-            let volume=saved.binding.target.volume
+            let volume=binding.target.volume
             for item in manifest.items {
                 try DestinationCapacity.debit(&budget,key:DestinationCapacity.key(for:volume),network:volume.isNetworkVolume,amount:DestinationCapacity.charge(size:item.size))
             }
@@ -414,12 +459,24 @@ final class SnapshotDatabase {
         }
     }
     func put(_ id:UUID,_ path:String,_ entry:SnapshotEntry)throws {
+        let index=batchAliases[id]
+        let wasPresent:Bool
+        if index != nil{wasPresent=try self.entry(id,path:path) != nil}
+        else{wasPresent=false}
         try statement("INSERT OR REPLACE INTO lite_entry VALUES(?,?,?)"){s in
             try bind(id.uuidString,1,s);try bind(path,2,s);try bind(JSONEncoder().encode(entry),3,s);try done(s)
+        }
+        if let index,!wasPresent,!index.insert(path){
+            // Exact SQLite keys can be canonically equivalent in Swift.
+            // Do not cache ambiguous state; the next full read fails closed.
+            batchAliases.removeValue(forKey:id)
         }
     }
     func remove(_ id:UUID,_ path:String)throws {
         try statement("DELETE FROM lite_entry WHERE pair=? AND path=?"){s in try bind(id.uuidString,1,s);try bind(path,2,s);try done(s)}
+        if sqlite3_changes(db)>0,let index=batchAliases[id],!index.remove(path){
+            batchAliases.removeValue(forKey:id)
+        }
     }
     func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
