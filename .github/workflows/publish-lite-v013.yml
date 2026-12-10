@@ -1,0 +1,262 @@
+name: Publish signed MacSync-Lite v0.1.3
+on:
+  workflow_run:
+    workflows: ["MacSync-Lite validation (internal only)"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      validation_run:
+        description: Successful v0.1.3 validation run ID
+        required: true
+        type: string
+      artifact_id:
+        description: Exact validated Universal artifact ID
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: macsync-lite-v013-publication
+  cancel-in-progress: false
+jobs:
+  sign:
+    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_sha == '2e6fdbab2c1485b7ccef3fa79784acd632451578' && github.event.workflow_run.id == 48538228568))
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    environment: macsync-lite-release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ inputs.validation_run || github.event.workflow_run.id }}
+      ARTIFACT_ID: ${{ inputs.artifact_id || '' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require independent production trust and exact successful validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s Packaging/SparklePublicKey.txt
+          public="$(cat Packaging/SparklePublicKey.txt)"
+          swift Packaging/verify-public-key.swift "$public"
+          test "$public" = 'ACA6U7z/LVM+Wkpv5qtY38Gq1l4nFVmvyFZeSiVRZFA='
+          # Only the expressly approved versioned validation can release 0.1.3.
+          test "$RUN_ID" = 48538228568
+          if [[ -z "$ARTIFACT_ID" ]]; then
+            ARTIFACT_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" | jq -er '[.artifacts[] | select(.name=="macsync-lite-internal-0.1.3" and .expired==false)] | if length==1 then .[0].id else error("Expected exactly one validated artifact") end')"
+          fi
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          printf 'ARTIFACT_ID=%s\n' "$ARTIFACT_ID" >> "$GITHUB_ENV"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > run.json
+          jq -e '.head_branch=="main" and .path==".github/workflows/validate-lite.yml" and .status=="completed" and .conclusion=="success" and .run_attempt==2' run.json
+          tested="$(jq -er .head_sha run.json)"
+          test "$tested" = 2e6fdbab2c1485b7ccef3fa79784acd632451578
+          git merge-base --is-ancestor "$tested" HEAD
+          test -z "$(git diff --name-only "$tested" HEAD -- . ':!.github/workflows/publish-lite-v013.yml' ':!docs/RELEASE_v0.1.3.md' ':!.github/workflows/validate-lite.yml')"
+          # The only change allowed to the validated workflow is excluding this
+          # release-only documentation and publication commit from its trigger.
+          git show "$tested:.github/workflows/validate-lite.yml" > tested-validation.yml
+          python3 - <<'PY'
+          from pathlib import Path
+          tested=Path("tested-validation.yml").read_text()
+          expected=tested.replace("      - '.github/workflows/publish-lite-v012.yml'\n", "      - '.github/workflows/publish-lite-v012.yml'\n      - '.github/workflows/publish-lite-v013.yml'\n      - 'docs/RELEASE_v0.1.3.md'\n")
+          assert Path(".github/workflows/validate-lite.yml").read_text()==expected
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # The installed app relies on exactly the existing pinned production key.
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = v0.1.2
+          # The original local job passed. Only the cancelled SMB job and
+          # its dependent package job were retried, on the same source SHA.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/1/jobs" | jq -e 'any(.jobs[]; .name=="local" and .conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/2/jobs" | jq -e 'any(.jobs[]; .name=="smb" and .conclusion=="success") and any(.jobs[]; .name=="package" and .conclusion=="success" and any(.steps[];.name=="Verify Sparkle install and tamper rejection" and .conclusion=="success"))'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48538228695" | jq -e --arg sha "$tested" '.head_sha==$sha and .status=="completed" and .conclusion=="success" and .path==".github/workflows/transfer-supplement.yml"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg sha "$tested" --argjson run "$RUN_ID" '.name=="macsync-lite-internal-0.1.3" and .expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$sha and (.digest|test("^sha256:[0-9a-f]{64}$"))' artifact.json
+          digest="$(jq -er .digest artifact.json)"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > tested-artifact.zip
+          printf '%s  tested-artifact.zip\n' "${digest#sha256:}" | shasum -a 256 -c -
+          mkdir signing-input
+          unzip -q tested-artifact.zip -d signing-input
+          test "$(cat signing-input/production-trust.txt)" = true
+          test "$(cat signing-input/sparkle-public-key.txt)" = "$public"
+          (cd signing-input && shasum -a 256 -c SHA256SUMS)
+          mkdir extracted
+          ditto -x -k signing-input/MacSync-Lite-v0.1.3-universal.zip extracted
+          app=extracted/MacSync-Lite.app
+          plist="$app/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = com.peppio1.macsync-lite
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = 0.1.3
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" = 4
+          test "$(/usr/libexec/PlistBuddy -c 'Print SUPublicEDKey' "$plist")" = "$public"
+          test "$(/usr/libexec/PlistBuddy -c 'Print SUFeedURL' "$plist")" = 'https://github.com/Peppio1/MacSync-Lite/releases/latest/download/appcast.xml'
+          test "$(/usr/libexec/PlistBuddy -c 'Print SURequireSignedFeed' "$plist")" = true
+          test "$(/usr/libexec/PlistBuddy -c 'Print SUVerifyUpdateBeforeExtraction' "$plist")" = true
+          test "$(/usr/libexec/PlistBuddy -c 'Print MacSyncLiteProductionTrust' "$plist")" = true
+          lipo "$app/Contents/MacOS/MacSyncLite" -verify_arch arm64 x86_64
+          lipo "$app/Contents/Frameworks/Sparkle.framework/Sparkle" -verify_arch arm64 x86_64
+          lipo "$app/Contents/Helpers/rclone" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --all-architectures "$app"
+          hdiutil verify signing-input/MacSync-Lite-v0.1.3-universal.dmg
+          printf 'TESTED_SHA=%s\nARTIFACT_DIGEST=%s\n' "$tested" "$digest" >> "$GITHUB_ENV"
+          bash Packaging/prepare-release-signing.sh
+      - name: Sign archive and feed with protected independent key
+        env:
+          MACSYNC_LITE_SPARKLE_PRIVATE_KEY: ${{ secrets.MACSYNC_LITE_SPARKLE_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "${MACSYNC_LITE_SPARKLE_PRIVATE_KEY:-}" || { echo "Independent signing secret missing"; exit 1; }
+          cat > "$RUNNER_TEMP/verify-lite-signing.swift" <<'SWIFT'
+          import Foundation
+          import CryptoKit
+          func fail()->Never {
+              FileHandle.standardError.write(Data("Independent signing key or signature invalid.\n".utf8))
+              exit(1)
+          }
+          let args=CommandLine.arguments
+          guard args.count==2 || args.count==4,
+                let publicBytes=Data(base64Encoded:args[1]),publicBytes.count==32,
+                let publicKey=try? Curve25519.Signing.PublicKey(rawRepresentation:publicBytes),
+                let encoded=ProcessInfo.processInfo.environment["MACSYNC_LITE_SPARKLE_PRIVATE_KEY"],
+                let seed=Data(base64Encoded:encoded),seed.count==32,
+                seed.base64EncodedString()==encoded,
+                let privateKey=try? Curve25519.Signing.PrivateKey(rawRepresentation:seed),
+                privateKey.publicKey.rawRepresentation==publicBytes else {fail()}
+          if args.count==4 {
+              guard let bytes=try? Data(contentsOf:URL(fileURLWithPath:args[2]),options:.mappedIfSafe),
+                    let signature=Data(base64Encoded:args[3]),
+                    publicKey.isValidSignature(signature,for:bytes) else {fail()}
+          }
+          print("Independent signing key/signature verified.")
+          SWIFT
+          public="$(cat Packaging/SparklePublicKey.txt)"
+          swift "$RUNNER_TEMP/verify-lite-signing.swift" "$public"
+          sign="$(cat "$RUNNER_TEMP/macsync-lite-release-signing/tool-path")"
+          mkdir signed
+          name=MacSync-Lite-v0.1.3-universal.zip
+          cp "signing-input/$name" signing-input/MacSync-Lite-v0.1.3-universal.dmg signing-input/rclone-provenance.txt signed/
+          sig="$(printf '%s\n' "$MACSYNC_LITE_SPARKLE_PRIVATE_KEY" | "$sign" -f - -p "signed/$name")"
+          printf '%s\n' "$MACSYNC_LITE_SPARKLE_PRIVATE_KEY" | "$sign" -f - --verify "signed/$name" "$sig"
+          swift "$RUNNER_TEMP/verify-lite-signing.swift" "$public" "signed/$name" "$sig"
+          printf '%s\n' "$sig" > "signed/$name.edsignature"
+          length="$(stat -f %z "signed/$name")"
+          cat > signed/appcast.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+          <title>MacSync-Lite</title><item><title>MacSync-Lite 0.1.3</title>
+          <sparkle:version>4</sparkle:version><sparkle:shortVersionString>0.1.3</sparkle:shortVersionString>
+          <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+          <description><![CDATA[Equivalenze Unicode e maiuscole, cancellazioni indipendenti, aggiornamento dati sorgenti, registro dettagliato e riparazione avvio al login.]]></description>
+          <enclosure url="https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.3/$name" sparkle:edSignature="$sig" length="$length" type="application/octet-stream"/>
+          </item></channel></rss>
+          XML
+          printf '%s\n' "$MACSYNC_LITE_SPARKLE_PRIVATE_KEY" | "$sign" -f - signed/appcast.xml >/dev/null
+          printf '%s\n' "$MACSYNC_LITE_SPARKLE_PRIVATE_KEY" | "$sign" -f - --verify signed/appcast.xml
+          cmp "signing-input/$name" "signed/$name"
+          cmp signing-input/MacSync-Lite-v0.1.3-universal.dmg signed/MacSync-Lite-v0.1.3-universal.dmg
+          printf 'commit=%s\nvalidation_run=%s\nartifact_id=%s\nartifact_digest=%s\n' "$TESTED_SHA" "$RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_DIGEST" > signed/build-provenance.txt
+          (cd signed && shasum -a 256 *.zip *.dmg *.edsignature appcast.xml build-provenance.txt rclone-provenance.txt > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macsync-lite-v013-signed
+          path: signed/*
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: sign
+    if: github.repository == 'Peppio1/MacSync-Lite' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: macsync-lite-v013-signed
+          path: candidate
+      - name: Verify signature, metadata and publish authorized stable release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          name=MacSync-Lite-v0.1.3-universal.zip
+          tested="$(sed -n 's/^commit=//p' candidate/build-provenance.txt)"
+          git merge-base --is-ancestor "$tested" HEAD
+          test -z "$(git diff --name-only "$tested" HEAD -- . ':!.github/workflows/publish-lite-v013.yml' ':!docs/RELEASE_v0.1.3.md' ':!.github/workflows/validate-lite.yml')"
+          # The only change allowed to the validated workflow is excluding this
+          # release-only documentation and publication commit from its trigger.
+          git show "$tested:.github/workflows/validate-lite.yml" > tested-validation.yml
+          python3 - <<'PY'
+          from pathlib import Path
+          tested=Path("tested-validation.yml").read_text()
+          expected=tested.replace("      - '.github/workflows/publish-lite-v012.yml'\n", "      - '.github/workflows/publish-lite-v012.yml'\n      - '.github/workflows/publish-lite-v013.yml'\n      - 'docs/RELEASE_v0.1.3.md'\n")
+          assert Path(".github/workflows/validate-lite.yml").read_text()==expected
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          (cd candidate && sha256sum -c SHA256SUMS)
+          printf '302a300506032b6570032100' | xxd -r -p > public.der
+          base64 -d Packaging/SparklePublicKey.txt >> public.der
+          base64 -d "candidate/$name.edsignature" > archive.sig
+          openssl pkeyutl -verify -pubin -keyform DER -inkey public.der -rawin -in "candidate/$name" -sigfile archive.sig
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          root=pathlib.Path("candidate")
+          name="MacSync-Lite-v0.1.3-universal.zip"
+          ns="{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+          item=ET.parse(root/"appcast.xml").getroot().find("channel/item")
+          assert item.findtext(ns+"version")=="4"
+          assert item.findtext(ns+"shortVersionString")=="0.1.3"
+          enclosure=item.find("enclosure")
+          assert enclosure.attrib["url"]=="https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.3/"+name
+          assert enclosure.attrib[ns+"edSignature"]==(root/(name+".edsignature")).read_text().strip()
+          assert int(enclosure.attrib["length"])==(root/name).stat().st_size
+          PY
+          if gh release view v0.1.3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"; exit 1
+          fi
+          # Tag the current default-branch commit, whose application/build sources
+          # are proven identical to the validated commit above. The provenance
+          # asset separately preserves the exact tested source and artifact IDs.
+          # GitHub requires additional workflow permission for divergent workflow
+          # files at a non-current tag target; do not broaden token privileges.
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release create v0.1.3 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "MacSync-Lite v0.1.3" --notes-file docs/RELEASE_v0.1.3.md --draft candidate/*
+          # A draft tag does not yet exist. Use the release ID and verify
+          # uploaded asset digests directly, before exposing the new feed.
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          jq -e --arg sha "$GITHUB_SHA" '[.[] | select(.tag_name=="v0.1.3" and .draft==true and .target_commitish==$sha)] | length==1' releases.json
+          release_id="$(jq -er '.[] | select(.tag_name=="v0.1.3" and .draft==true) | .id' releases.json)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > draft.json
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          root=pathlib.Path("candidate")
+          files={p.name:p for p in root.iterdir() if p.is_file()}
+          assets=json.loads(pathlib.Path("draft.json").read_text())["assets"]
+          assert len(files)==len(assets)==7
+          assert set(files)=={a["name"] for a in assets}
+          for a in assets:
+              p=files[a["name"]]
+              assert a["state"]=="uploaded" and a["size"]==p.stat().st_size
+              with p.open("rb") as f:
+                  assert a["digest"]=="sha256:"+hashlib.file_digest(f,"sha256").hexdigest()
+              print("Draft asset verified:",p.name)
+          PY
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -F prerelease=false -f make_latest=true -f target_commitish="$GITHUB_SHA" > published.json
+          jq -e '.draft==false and .prerelease==false and .tag_name=="v0.1.3" and (.assets|length)==7' published.json
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.3" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release view v0.1.3 --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,url,assets | jq -e '.isDraft==false and .isPrerelease==false and .tagName=="v0.1.3" and (.assets|length)==7'
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml" -o public-appcast.xml
+          cmp public-appcast.xml candidate/appcast.xml
+          echo 'LITE_RELEASE_PUBLIC_VERIFIED v0.1.3'

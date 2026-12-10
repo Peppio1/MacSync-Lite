@@ -10,6 +10,8 @@ on:
       - '.github/workflows/publish-lite-v010.yml'
       - '.github/workflows/publish-lite-v011.yml'
       - '.github/workflows/publish-lite-v012.yml'
+      - '.github/workflows/publish-lite-v013.yml'
+      - 'docs/RELEASE_v0.1.3.md'
       - 'docs/RELEASE_v0.1.2.md'
       - 'docs/RELEASE_v0.1.1.md'
       - 'docs/RELEASE_v0.1.0.md'
