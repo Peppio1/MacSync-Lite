@@ -36,6 +36,7 @@ jobs:
           swift test 2>&1 | tee "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_SNAPSHOT_PERSISTENCE full_destination_scans=1 sync_destination_scans=0' "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_V015_BATCH_SYNC_RECOVERY no_destination_scan=true no_recopy=true missing_replanned=true worker_blocked=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_V015_BATCH_ALIAS_CACHE reused=true own_writes=true external_invalidated=true conflict_rejected=true' "$RUNNER_TEMP/lite-local.log"
   smb:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15
