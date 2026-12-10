@@ -20,6 +20,21 @@ public enum LiteError: LocalizedError {
         switch self { case .blocked(let reason): return reason }
     }
 }
+public struct LiteMirrorProtection:Codable,Equatable,Sendable {
+    public var protectEmptySource=true
+    public var protectAbsolute=true
+    public var absoluteLimit=1000
+    public var protectFraction=true
+    public var minimumFractionCount=100
+    public var percentLimit=20
+    public init(){}
+    func blocks(sourceCount:Int,targetCount:Int,deletions:Int)->Bool {
+        guard deletions>0 else{return false}
+        return (protectEmptySource && sourceCount==0) ||
+            (protectAbsolute && deletions>=max(1,absoluteLimit)) ||
+            (protectFraction && deletions>=max(1,minimumFractionCount) && Double(deletions)/Double(max(targetCount,1))>=Double(max(1,min(100,percentLimit)))/100)
+    }
+}
 public struct MirrorResult: Sendable, Equatable {
     public var sourceEntries=0
     public var destinationEntries=0
@@ -35,6 +50,8 @@ public struct MirrorResult: Sendable, Equatable {
     public var skippedUnstable=0
     public var recoveredOperations=0
     public var deferredDeletions=0
+    public var errors=0
+    public var skippedFailed=0
     public init() {}
 }
 /// Metadata totals exclude the configured roots and technical files.

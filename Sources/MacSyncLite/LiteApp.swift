@@ -9,6 +9,7 @@ private struct Settings: Codable, Equatable {
     var rectify=true
     // v0.1.1 disabled both by default and reset mirror on configuration changes.
     var operationalDefaultsApplied:Bool?=true
+    var mirrorProtection:LiteMirrorProtection?
     var auditEnabled=false
     var syncEnabled=false
     var audit=SyncSchedule(frequency:.weekly,interval:1,hour:9,minute:0,weekday:2)
@@ -364,7 +365,7 @@ private final class Cancellation: @unchecked Sendable {
                 if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
                 else if destinationOnly {value=try engine.scanDestinations(selected,cancelled:flag.isCancelled,onProgress:observe)}
                 else if audit {value=try engine.verifyArchive(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else {value=try engine.synchronize(selected,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
+                else {value=try engine.synchronize(selected,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
             DispatchQueue.main.async {
@@ -386,6 +387,9 @@ private final class Cancellation: @unchecked Sendable {
                         self.result=value
                         if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows;self.saveArchive()}
                         self.status=value.skippedUnstable>0 ? "Copie completate; file in modifica rimandati e cancellazioni sospese." : "Sincronizzazione completata."
+                        if value.errors>0 || value.skippedFailed>0 || value.deferredDeletions>0 {
+                            self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese."
+                        }
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
                     }
                 case .failure(let error):
@@ -396,7 +400,7 @@ private final class Cancellation: @unchecked Sendable {
                 let record:LiteCycleRecord
                 switch outcome {
                 case .success(let value):
-                    record=LiteCycleRecord(id:cycle,kind:kind,started:began,finished:now,level:value.skippedUnstable>0 ? "Avviso":"Completato",message:self.status,counts:LiteCounts(value))
+                    record=LiteCycleRecord(id:cycle,kind:kind,started:began,finished:now,level:value.errors>0 || value.skippedUnstable>0 || value.skippedFailed>0 || value.deferredDeletions>0 ? "Avviso":"Completato",message:self.status,counts:LiteCounts(value))
                 case .failure:
                     record=LiteCycleRecord(id:cycle,kind:kind,started:began,finished:now,level:"Errore",message:self.status,counts:nil)
                 }
@@ -443,7 +447,8 @@ private struct LiteCounts:Codable,Equatable {
     var deleted:Int
     var renamed:Int
     var skipped:Int
-    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable}
+    var errors:Int?
+    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors}
 }
 private struct LiteCycleRecord:Codable,Identifiable,Equatable {
     var id=UUID()
@@ -680,7 +685,7 @@ private struct LiteFolderZone:View {
                     metric("Eliminati",c?.deleted,"trash",MacSyncColors.orange(scheme))
                     metric("Rettificati",c?.renamed,"pencil",MacSyncColors.blue(scheme))
                     metric("Saltati",c?.skipped,"forward.end",Color.purple)
-                    metric("Errori",model.lastCycle.map{$0.level=="Errore" ? 1:0},"exclamationmark.triangle",MacSyncColors.red(scheme))
+                    metric("Errori",c?.errors ?? model.lastCycle.map{$0.level=="Errore" ? 1:0},"exclamationmark.triangle",MacSyncColors.red(scheme))
                 }
             }
             LitePanel("Cartelle",icon:"folder",compact:true){
@@ -880,8 +885,13 @@ private struct LiteFolderZone:View {
             HStack(alignment:.top,spacing:12){
                 LitePanel("Sicurezza",icon:"checkmark.shield"){
                     Toggle("Cancellazioni speculari",isOn:Binding(get:{model.settings.mirror},set:{v in if v{confirmMirror=true}else{model.settings.mirror=false}}))
-                    Toggle("Rettifica nomi incompatibili",isOn:Binding(get:{model.settings.rectify},set:{v in if v{confirmRename=true}else{model.settings.rectify=false}}))
+                    Toggle("Rettifica automatica nomi incompatibili",isOn:Binding(get:{model.settings.rectify},set:{v in if v{confirmRename=true}else{model.settings.rectify=false}}))
                     Divider()
+                    Toggle("Proteggi sorgente completamente vuota",isOn:Binding(get:{(model.settings.mirrorProtection ?? LiteMirrorProtection()).protectEmptySource},set:{v in var p=model.settings.mirrorProtection ?? LiteMirrorProtection();p.protectEmptySource=v;model.settings.mirrorProtection=p}))
+                    Toggle("Limite assoluto cancellazioni",isOn:Binding(get:{(model.settings.mirrorProtection ?? LiteMirrorProtection()).protectAbsolute},set:{v in var p=model.settings.mirrorProtection ?? LiteMirrorProtection();p.protectAbsolute=v;model.settings.mirrorProtection=p}))
+                    Stepper("Limite: \((model.settings.mirrorProtection ?? LiteMirrorProtection()).absoluteLimit)",value:Binding(get:{(model.settings.mirrorProtection ?? LiteMirrorProtection()).absoluteLimit},set:{v in var p=model.settings.mirrorProtection ?? LiteMirrorProtection();p.absoluteLimit=v;model.settings.mirrorProtection=p}),in:1...1000000,step:100)
+                    Toggle("Limite percentuale (da 100 elementi)",isOn:Binding(get:{(model.settings.mirrorProtection ?? LiteMirrorProtection()).protectFraction},set:{v in var p=model.settings.mirrorProtection ?? LiteMirrorProtection();p.protectFraction=v;model.settings.mirrorProtection=p}))
+                    Stepper("Percentuale: \((model.settings.mirrorProtection ?? LiteMirrorProtection()).percentLimit)%",value:Binding(get:{(model.settings.mirrorProtection ?? LiteMirrorProtection()).percentLimit},set:{v in var p=model.settings.mirrorProtection ?? LiteMirrorProtection();p.percentLimit=v;model.settings.mirrorProtection=p}),in:1...100)
                     Text("Lo snapshot viene aggiornato ad ogni operazione confermata. Le scansioni aggiornano i dati archivio; la scansione destinazione aggiorna lo snapshot.").font(.caption).foregroundStyle(.secondary)
                 }.disabled(locked)
                 LitePanel("Aggiornamenti",icon:"arrow.clockwise"){

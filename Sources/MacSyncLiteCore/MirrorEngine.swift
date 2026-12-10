@@ -445,7 +445,7 @@ public final class MirrorEngine {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
         return x==y ? a<b : x<y
     }
-    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,onProgress:(LiteProgress)->Void,cycle:UUID?)throws->Plan {
+    private func prepare(_ config:MirrorPair,_ pair:BoundPair,_ cancelled:()->Bool,_ onScan:(ScanSide)->Void,_ result:inout MirrorResult,mirrorEnabled:Bool,rectifyNames:Bool,protection:LiteMirrorProtection,continueOnError:Bool,onProgress:(LiteProgress)->Void,cycle:UUID?)throws->Plan {
         guard let saved=try read(config,pair),!saved.dirty else {
             throw LiteError.blocked("Snapshot assente o esito precedente incerto: eseguire Verifica archivio")
         }
@@ -481,8 +481,12 @@ public final class MirrorEngine {
         }
         for path in target.keys where source[path]==nil { deletes.append(path) }
         // Conservative initial threshold: no unattended empty-root or mass purge.
-        if mirrorEnabled && !deletes.isEmpty && (source.isEmpty || deletes.count>=1000 || (deletes.count>=100 && Double(deletes.count)/Double(max(target.count,1))>=0.2)) {
-            throw LiteError.blocked("Protezione cancellazioni massive: \(deletes.count) su \(target.count). Nessuna scrittura sul server per questo ciclo.")
+        if mirrorEnabled && protection.blocks(sourceCount:source.count,targetCount:target.count,deletions:deletes.count) {
+            let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count)"
+            if !continueOnError {throw LiteError.blocked(message+". Nessuna scrittura sul server per questo ciclo.")}
+            result.deferredDeletions+=deletes.count
+            if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))}
+            deletes=[]
         }
         result.sourceEntries+=source.count;result.destinationEntries+=target.count
         return Plan(config:config,pair:pair,source:source,target:target,directories:dirs.sorted(by:shallow),copies:copies.sorted(),deletes:deletes.sorted{shallow($1,$0)})
@@ -646,6 +650,14 @@ public final class MirrorEngine {
         // inode and size do not veto removal of a currently absent source path.
         // Verify the live object immediately before mutation instead.
         try absent();try check(p,cancelled)
+        if literal {
+            let names=try FileManager.default.contentsOfDirectory(atPath:parent.url.path)
+            let aliases=names.filter{!exact($0,parent.name) && WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(parent.name)}
+            for alias in aliases {
+                let other=SafeParent(url:parent.url,name:alias,device:parent.device,stamp:parent.stamp)
+                guard let distinct=try other.item(literal:true),!distinct.sameObject(actual) else{throw MountedCopyError.destinationConflict}
+            }
+        }
         guard try parent.item(literal:literal)==actual else{throw MountedCopyError.destinationChanging}
         if let direct=smbTransfer(p),!literal {
             try direct.pathOperation(actual.kind == .directory ? "rmdir":"deletefile",url:parent.url.appendingPathComponent(parent.name),shouldContinue:{ !cancelled() },diagnostic:diagnostic)
@@ -664,7 +676,7 @@ public final class MirrorEngine {
     }
     /// One-way incremental mirror. No recursive destination enumeration:
     /// only source scans and exact checks on parents/paths being mutated.
-    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in},cycle:UUID?=nil,retainedCycles:[UUID]?=nil)throws->MirrorResult {
+    public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,protection:LiteMirrorProtection=LiteMirrorProtection(),continueOnError:Bool=false,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in},cycle:UUID?=nil,retainedCycles:[UUID]?=nil)throws->MirrorResult {
         try acquire();defer{operation.unlock()}
         try requireQuiescent()
         if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
@@ -680,8 +692,15 @@ public final class MirrorEngine {
                 if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
                     throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
                 }
-                try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
-                plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,onProgress:onProgress,cycle:cycle))
+                do {
+                    try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
+                    plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,protection:protection,continueOnError:continueOnError,onProgress:onProgress,cycle:cycle))
+                } catch {
+                    if !continueOnError || cancelled(){throw error}
+                    try check(pair,cancelled)
+                    result.errors+=1
+                    if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"Coppia sospesa: "+error.localizedDescription))}
+                }
             }
             // Simulate the real execution order before any server mutation.
             // No deletion credit: copies always precede mirror deletions.
@@ -726,7 +745,7 @@ public final class MirrorEngine {
             activeIntent=plan.config.id
         }
         var phase="preparazione"
-        let allowDeletes=mirrorEnabled && result.skippedUnstable==0
+        let allowDeletes=mirrorEnabled && result.skippedUnstable==0 && result.errors==0
         let total=plans.reduce(0){$0+$1.directories.count+$1.copies.count+(allowDeletes ? $1.deletes.count:0)}
         let started=ProcessInfo.processInfo.systemUptime
         var completed=0,bytes:Int64=0
@@ -744,6 +763,35 @@ public final class MirrorEngine {
             lastReport=now
             onProgress(LiteProgress(phase:label,path:path,completed:completed,total:total,bytes:bytes,seconds:now-started,transferBytesPerSecond:rate))
         }
+        var blockedPairs=Set<UUID>()
+        func skipped(_ plan:Plan,_ path:String,_ message:String)throws {
+            result.skippedFailed+=1;completed+=1
+            if let detail=event(.skipped,plan,path,message:message){try db.appendEvent(detail)}
+        }
+        // Per-operation failure isolation. Only an unconfirmed mutation blocks
+        // its own pair. Once the operation is reconciled, independent paths
+        // in that pair may continue. Never retry a failed path within the cycle.
+        func handle(_ error:Error,plan:inout Plan,path:String)throws {
+            guard continueOnError,!cancelled() else{throw error}
+            try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
+            result.errors+=1;completed+=1
+            if let detail=event(.error,plan,path,message:details(phase+": "+error.localizedDescription)){try db.appendEvent(detail)}
+            if let id=activeIntent {
+                try db.markQuiescent(id)
+                do {
+                    try recover(plan.config,plan.pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
+                    if let saved=try read(plan.config,plan.pair),!saved.dirty {plan.target=saved.entries}
+                    else {blockedPairs.insert(plan.config.id)}
+                } catch {
+                    blockedPairs.insert(plan.config.id)
+                    if let detail=event(.error,plan,path,message:"Esito non confermato; coppia sospesa: "+error.localizedDescription){try db.appendEvent(detail)}
+                }
+                activeIntent=nil
+            }
+            // A lost mount cannot be used for further operations; other
+            // mappings will independently verify their own binding.
+            do{try check(plan.pair,cancelled)}catch{blockedPairs.insert(plan.config.id)}
+        }
         report("Preparazione trasferimenti","",force:true)
         do {
             // Across ALL mappings, publish new copies before any delete.
@@ -751,7 +799,11 @@ public final class MirrorEngine {
             // merely because the new mirror has not been processed yet.
             for index in plans.indices {
                 var plan=plans[index]
+                var failedDirectories=Set<String>()
+                func dependent(_ path:String)->Bool {failedDirectories.contains{path==$0 || path.hasPrefix($0+"/")}}
                 for path in plan.directories {
+                    if blockedPairs.contains(plan.config.id) || dependent(path){try skipped(plan,path,"Cartella dipendente da operazione non completata");continue}
+                    do {
                     diagnostics.removeAll(keepingCapacity:true)
                     phase="creazione cartella"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
@@ -762,8 +814,11 @@ public final class MirrorEngine {
                     activeIntent=nil
                     plan.target[path]=created
                     result.createdDirectories+=1;result.destinationEntries+=1;completed+=1
+                    } catch {try handle(error,plan:&plan,path:path);if plan.target[path]==nil{failedDirectories.insert(path)}}
                 }
                 for path in plan.copies {
+                    if blockedPairs.contains(plan.config.id) || dependent(path){try skipped(plan,path,"Trasferimento dipendente da operazione non completata");continue}
+                    do {
                     diagnostics.removeAll(keepingCapacity:true)
                     phase="trasferimento file"
                     activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
@@ -789,12 +844,23 @@ public final class MirrorEngine {
                     // Clear a live rate promptly; small files without a sample
                     // keep the normal throttling instead of flooding the UI.
                     report("Trasferimento file",plan.pair.source.lastPathComponent+"/"+path,force:lastSampleSeconds>0)
+                    } catch {try handle(error,plan:&plan,path:path)}
                 }
                 plans[index]=plan
             }
-            if mirrorEnabled && result.skippedUnstable==0 {
-                for plan in plans {
+            // Across mappings a failed or deferred copy can be the new
+            // location of a moved file. Suppress deletes for this cycle, not
+            // subsequent independent copies. Retry next cycle.
+            if mirrorEnabled && result.skippedUnstable==0 && result.errors==0 && result.skippedFailed==0 {
+                for index in plans.indices {
+                    var plan=plans[index]
+                    var failedChildren=Set<String>()
                     for path in plan.deletes {
+                        if blockedPairs.contains(plan.config.id) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
+                            try skipped(plan,path,"Cancellazione dipendente da elemento non eliminato")
+                            result.deferredDeletions+=1;continue
+                        }
+                        do {
                         diagnostics.removeAll(keepingCapacity:true)
                         phase="cancellazione"
                         activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
@@ -802,14 +868,17 @@ public final class MirrorEngine {
                         try check(plan.pair,cancelled);try begin(plan,path,.delete)
                         try delete(path,plan:plan,cancelled:cancelled,diagnostic:observeDiagnostic)
                         try db.complete(plan.config.id,path:path,entry:nil,event:event(.deleted,plan,path,message:details(plan.target[path]?.target.kind == .directory ? "Cartella eliminata":"File eliminato")));activeIntent=nil;result.deleted+=1;result.destinationEntries-=1;completed+=1
+                        plan.target.removeValue(forKey:path)
+                        } catch {try handle(error,plan:&plan,path:path);failedChildren.insert(path);result.deferredDeletions+=1}
                     }
+                    plans[index]=plan
                 }
-            }
+            } else if mirrorEnabled {result.deferredDeletions+=plans.reduce(0){$0+$1.deletes.count}}
             diagnostics.removeAll(keepingCapacity:true)
             phase="verifica finale"
             activePath="";activeSource="";activeTarget=""
             report("Controlli finali","",force:true)
-            for plan in plans { try check(plan.pair,cancelled) }
+            for plan in plans where !blockedPairs.contains(plan.config.id) { try check(plan.pair,cancelled) }
             for plan in plans {
                 try db.log(plan.config.id,"sincronizzazione","copie=\(result.copied) cartelle=\(result.createdDirectories) eliminazioni=\(result.deleted) instabili=\(result.skippedUnstable)")
             }
