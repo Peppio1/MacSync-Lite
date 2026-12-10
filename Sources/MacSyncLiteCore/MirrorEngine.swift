@@ -26,8 +26,8 @@ public final class MirrorEngine {
         do { try lock.verifyHeld(at:state.appendingPathComponent("lite.lock")) }
         catch { operation.unlock();throw error }
     }
-    private func requireQuiescent()throws{
-        guard try !db.hasActiveBatch() else{throw LiteError.blocked("Lotto interrotto ancora da riconciliare")}
+    private func requireQuiescent(allowBatchRecovery:Bool=false)throws{
+        if !allowBatchRecovery,try db.hasActiveBatch(){throw LiteError.blocked("Lotto interrotto ancora da riconciliare mediante sincronizzazione")}
         guard try db.pending().allSatisfy({$0.safeToInspect(currentBoot:bootSession)}) else {
             throw LiteError.blocked("Trasferimento interrotto da arresto anomalo: riavviare il Mac per garantire la terminazione di Rclone prima di riprendere")
         }
@@ -816,7 +816,7 @@ public final class MirrorEngine {
     /// only source scans and exact checks on parents/paths being mutated.
     public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,protection:LiteMirrorProtection=LiteMirrorProtection(),continueOnError:Bool=false,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in},cycle:UUID?=nil,retainedCycles:[UUID]?=nil)throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        try requireQuiescent()
+        try requireQuiescent(allowBatchRecovery:true)
         if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
         var result=MirrorResult()
         var plans:[Plan]=[]
@@ -852,6 +852,17 @@ public final class MirrorEngine {
                     if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
                         throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
                     }
+                    if try !db.batch(config.id).isEmpty {
+                        onProgress(LiteProgress(phase:"Recupero lotto interrotto",path:pair.target.lastPathComponent))
+                        let recovered=try BatchRecovery.reconcile(db:db,config:config,pair:pair,currentBoot:bootSession,
+                            cycle:cycle,cancelled:cancelled,check:{try self.check(pair,cancelled)})
+                        result.copied+=recovered.confirmed.count
+                        result.newFiles+=recovered.confirmed.count
+                        result.recoveredOperations+=recovered.confirmed.count
+                        guard recovered.unresolved.isEmpty else{
+                            throw LiteError.blocked("Lotto con file non riconciliati: risolvere i conflitti prima di riprendere questa coppia")
+                        }
+                    }
                     let held:Set<String>
                     if continueOnError {
                         held=try recoverForContinuation(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
@@ -870,6 +881,9 @@ public final class MirrorEngine {
                     if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"Coppia sospesa: "+error.localizedDescription))}
                 }
             }
+            // An outstanding batch for an unavailable or unconfigured pair
+            // must not authorize deletions elsewhere, even with continuation.
+            if try db.hasActiveBatch(){allPlansComplete=false}
             // Simulate the real execution order before any server mutation.
             // No deletion credit: copies always precede mirror deletions.
             // An unknown capacity must not silently disable the 15% guard.
