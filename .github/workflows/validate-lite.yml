@@ -106,10 +106,12 @@ jobs:
           test "$(git -C "$old" rev-parse HEAD)" = e7d60a8b66c87e04130690855309d92a8d501012
           cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
           export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
-          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests/testDirectUpgradeFromReleased013 2>&1 | tee "$work/seed.log"
+          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
           grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
           MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
           grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
+          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
