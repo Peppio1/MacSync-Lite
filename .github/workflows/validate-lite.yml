@@ -13,6 +13,8 @@ on:
       - '.github/workflows/validate-lite.yml'
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 concurrency:
   group: lite-validation-${{ github.ref }}
@@ -21,6 +23,7 @@ permissions:
   contents: read
 jobs:
   local:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -33,6 +36,7 @@ jobs:
           swift test 2>&1 | tee "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_SNAPSHOT_PERSISTENCE full_destination_scans=1 sync_destination_scans=0' "$RUNNER_TEMP/lite-local.log"
   smb:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15
     timeout-minutes: 45
     env:
@@ -84,6 +88,12 @@ jobs:
           grep -F 'LITE_V012_SMB changed_extras_deleted=true independent_copy_continues=true isolated_path_persistent=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V013_EQUIVALENCE case_unicode=true source_totals=true no_destination_scan=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V013_INDEPENDENT_DELETE unrelated_deleted=true potential_move_preserved=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V014_METADATA_MOVE bidirectional=true unknown_preserved=true ignored_metadata=true average=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V014_LOCAL_RCLONE metadata_move=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V014_TIMING scope=local' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V014_TIMING scope=smb' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V014_BATCH_EXPERIMENT scope=local' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V014_BATCH_EXPERIMENT scope=smb' "$RUNNER_TEMP/lite-smb.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:

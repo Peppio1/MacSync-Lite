@@ -188,7 +188,12 @@ struct SafeParent {
     }
     func item(literal:Bool=false) throws -> FileStamp? {
         let names=try FileManager.default.contentsOfDirectory(atPath:url.path)
-        let aliases=names.filter{literal ? exact($0,name):WindowsPathSafety.comparisonFold($0)==WindowsPathSafety.comparisonFold(name)}
+        let aliases:[String]
+        if literal {aliases=names.filter{exact($0,name)}}
+        else {
+            let key=WindowsPathSafety.comparisonFold(name)
+            aliases=names.filter{WindowsPathSafety.comparisonFold($0)==key}
+        }
         if aliases.isEmpty {
             guard try withFD({try checkedLeaf($0)})==nil else { throw MountedCopyError.destinationConflict }
             return nil

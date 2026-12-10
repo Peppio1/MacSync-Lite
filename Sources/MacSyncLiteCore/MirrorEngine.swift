@@ -113,8 +113,15 @@ public final class MirrorEngine {
     /// Validate destination-compatible exact spellings and reject ambiguous paths.
     private func validPaths(_ entries:[String:FileStamp])throws {
         var folds=Set<String>()
+        var components:[String:Bool]=[:]
         for path in entries.keys {
-            guard WindowsPathSafety.validRelativePath(path),folds.insert(WindowsPathSafety.comparisonFold(path)).inserted else {
+            let valid = !path.isEmpty && path.split(separator:"/",omittingEmptySubsequences:false).allSatisfy{part in
+                let name=String(part)
+                if let cached=components[name] {return cached}
+                let value=WindowsPathSafety.validComponent(name)
+                components[name]=value;return value
+            }
+            guard valid,folds.insert(WindowsPathSafety.comparisonFold(path)).inserted else {
                 throw LiteError.blocked("Nome incompatibile o ambiguo: "+path)
             }
         }
@@ -502,7 +509,8 @@ public final class MirrorEngine {
             throw LiteError.blocked("Metadati esclusi con esito precedente incerto: eseguire Scansione destinazione")
         }
         for path in ignored {try db.remove(config.id,path)}
-        let filteredTarget=saved.entries.filter{!LiteScanner.ignoredPath($0.key)}
+        var filteredTarget=saved.entries
+        for path in ignored {filteredTarget.removeValue(forKey:path)}
         var source=try scan(pair,.source,cancelled,onScan,onProgress)
         let repaired=rectifyNames ? try rectify(source,pair:pair,target:filteredTarget,cancelled:cancelled,cycle:cycle) : [:]
         result.renamed+=repaired.count
@@ -561,7 +569,9 @@ public final class MirrorEngine {
         }
         source=mapped
         let sourceFolds=Set(actualSource.keys.map{WindowsPathSafety.folded($0)})
-        for path in target.keys where !sourceFolds.contains(WindowsPathSafety.folded(path)) && !held.contains(where:{related($0,path)}) { deletes.append(path) }
+        for (fold,paths) in targetFold where !sourceFolds.contains(fold) {
+            for path in paths where !held.contains(where:{related($0,path)}) {deletes.append(path)}
+        }
         // Conservative initial threshold: no unattended empty-root or mass purge.
         if mirrorEnabled && protection.blocks(sourceCount:source.count,targetCount:target.count,deletions:deletes.count) {
             let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count)"

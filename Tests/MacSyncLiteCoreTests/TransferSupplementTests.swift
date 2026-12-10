@@ -645,4 +645,91 @@ final class TransferSupplementTests:XCTestCase {
         try metadataMove(root,.rclone(helper))
         print("LITE_V014_METADATA_MOVE bidirectional=true unknown_preserved=true ignored_metadata=true average=true")
     }
+
+    func testLocalRcloneMetadataMove()throws {
+        guard let helper=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
+            throw XCTSkip("Pinned Rclone fixture not requested")
+        }
+        try metadataMove(nil,.rclone(URL(fileURLWithPath:helper)))
+        print("LITE_V014_LOCAL_RCLONE metadata_move=true")
+    }
+
+    private func briefPerformance(_ root:URL?,helper:URL,label:String)throws {
+        try lab(root){l in
+            let fm=FileManager.default
+            let payload=Data(repeating:0x42,count:64*1024)
+            let names=(0..<24).map{String(format:"Album %02d/Photo à %02d.jpg",$0/6,$0)}
+            for path in names {try write(payload,path,under:l.source)}
+            try write(payload,".DS_Store",under:l.source)
+            try write(payload,"Album 00/._metadata",under:l.source)
+            let e=try engine(l,.rclone(helper))
+            let clock={ProcessInfo.processInfo.systemUptime}
+            var start=clock()
+            let source=try e.scanSources([l.pair])
+            let scanSeconds=clock()-start
+            XCTAssertEqual(source.sourceTotals?.files,names.count)
+            start=clock()
+            _=try e.verifyArchive([l.pair])
+            let auditSeconds=clock()-start
+            var sides:[MirrorEngine.ScanSide]=[]
+            var last:LiteProgress?
+            start=clock()
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,onScan:{sides.append($0)},onProgress:{last=$0})
+            let syncSeconds=clock()-start
+            XCTAssertEqual(result.copied,names.count)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertTrue(sides.allSatisfy{$0 == .source})
+            for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(".DS_Store").path))
+            XCTAssertNotNil(last?.transferBytesPerSecond)
+            start=clock()
+            let noop=try sync(e,[l.pair])
+            let noopSeconds=clock()-start
+            XCTAssertEqual(noop.copied,0);XCTAssertEqual(noop.deleted,0)
+            print("LITE_V014_TIMING scope=\(label) files=\(names.count) bytes=\(payload.count*names.count) scan_s=\(scanSeconds) audit_s=\(auditSeconds) sync_s=\(syncSeconds) noop_s=\(noopSeconds) average_bps=\(last?.transferBytesPerSecond ?? 0)")
+            // Isolated experiment only. No new batch engine is adopted.
+            // Compare direct copyto per file with explicit file-list copy,
+            // using the same data and volume, with no traverse or deletes.
+            let single=l.target.appendingPathComponent("experiment-single")
+            let group=l.target.appendingPathComponent("experiment-group")
+            for dir in [single,group] {try fm.createDirectory(at:dir,withIntermediateDirectories:true)}
+            let direct=StageTransferEngine.rcloneDirect(helper)
+            start=clock()
+            for name in names {
+                try direct.copyDirect(source:l.source.appendingPathComponent(name),destination:single.appendingPathComponent(name),newFile:true,shouldContinue:{true},progress:{_,_ in})
+            }
+            let singleSeconds=clock()-start
+            let list=l.base.appendingPathComponent("exact-files.txt")
+            try (names.joined(separator:"\n")+"\n").write(to:list,atomically:true,encoding:.utf8)
+            func batch(_ target:URL)throws->Int32{
+                let process=Process()
+                process.executableURL=helper
+                process.arguments=["copy","--config","/dev/null","--files-from-raw",list.path,"--no-traverse","--ignore-times","--immutable","--transfers","1","--checkers","1","--retries","1","--low-level-retries","1","--multi-thread-streams","0","--local-no-clone","--buffer-size","16Mi","--",l.source.path,target.path]
+                process.environment=["PATH":"/usr/bin:/bin","LC_ALL":"en_US.UTF-8"]
+                process.standardOutput=FileHandle.nullDevice;process.standardError=FileHandle.nullDevice
+                try process.run();process.waitUntilExit();return process.terminationStatus
+            }
+            start=clock()
+            let code=try batch(group)
+            let batchSeconds=clock()-start
+            let matching=names.filter{(try? Data(contentsOf:group.appendingPathComponent($0)))==payload}.count
+            let excluded=(!fm.fileExists(atPath:group.appendingPathComponent(".DS_Store").path) && !fm.fileExists(atPath:group.appendingPathComponent("Album 00/._metadata").path))
+            let conflict=l.target.appendingPathComponent("experiment-conflict")
+            let original=Data([9,8,7])
+            try write(original,names[0],under:conflict)
+            let failureCode=try batch(conflict)
+            let conflictPreserved=(try? Data(contentsOf:conflict.appendingPathComponent(names[0])))==original
+            let independent=names.dropFirst().filter{(try? Data(contentsOf:conflict.appendingPathComponent($0)))==payload}.count
+            print("LITE_V014_BATCH_EXPERIMENT scope=\(label) files=\(names.count) single_s=\(singleSeconds) batch_s=\(batchSeconds) exit=\(code) matching=\(matching) excluded=\(excluded) conflict_exit=\(failureCode) conflict_preserved=\(conflictPreserved) independent=\(independent)")
+            XCTAssertEqual(code,0);XCTAssertEqual(matching,names.count);XCTAssertTrue(excluded)
+            // Negative result is a design constraint, not a production failure.
+            // Never adopt this experiment until per-file journal/recovery is proven.
+        }
+    }
+
+    func testActualSMBBriefRclonePerformanceExperiment()throws {
+        let (root,helper)=try smb()
+        try briefPerformance(nil,helper:helper,label:"local")
+        try briefPerformance(root,helper:helper,label:"smb")
+    }
 }
