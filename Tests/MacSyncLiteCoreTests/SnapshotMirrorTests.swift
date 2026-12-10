@@ -432,4 +432,22 @@ final class SnapshotMirrorTests:XCTestCase {
             XCTAssertEqual(allowed.deleted,1)
         }
     }
+
+    func testDetailedLogExportEscapesAndReadsEvents()throws{
+        try lab{l in
+            try write("data","file.jpg",l.source)
+            let engine=try engine(l)
+            _=try engine.verifyArchive([l.pair])
+            let cycle=UUID()
+            let value=try engine.synchronize([l.pair],mirrorEnabled:true,cycle:cycle)
+            XCTAssertEqual(value.sourceTotals,ArchiveTotals(files:1,folders:0,bytes:4))
+            var events:[LiteFileEvent]=[]
+            try LiteLogExport.details(stateDirectory:l.state,cycle:cycle){events.append($0)}
+            XCTAssertEqual(events.count,1)
+            XCTAssertEqual(events.first?.path,"file.jpg")
+            XCTAssertEqual(LiteLogExport.quote("=SUM(1)"),"\"'=SUM(1)\"")
+            XCTAssertEqual(LiteLogExport.quote("  +x"),"\"'  +x\"")
+            XCTAssertEqual(LiteLogExport.quote("a;\"b"),"\"a;\"\"b\"")
+        }
+    }
 }

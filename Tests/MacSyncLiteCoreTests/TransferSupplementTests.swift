@@ -506,4 +506,63 @@ final class TransferSupplementTests:XCTestCase {
         }
         print("LITE_V012_SMB changed_extras_deleted=true independent_copy_continues=true isolated_path_persistent=true")
     }
+
+    func testActualSMBEquivalentAccentedPathsAndSourceTotals()throws{
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let sourceFolder="51424 AD666 - PCB SENS DI PROSSIMITÀ PER OPPO RENO6 PRO 5G"
+            let serverFolder=sourceFolder.lowercased().decomposedStringWithCanonicalMapping
+            try write(Data([1,2,3]),sourceFolder+"/UPDATE.jpg",under:l.source)
+            try write(Data([4,5]),sourceFolder+"/NEW.jpg",under:l.source)
+            try write(Data([6]),serverFolder+"/update.jpg",under:l.target)
+            try write(Data([7]),serverFolder+"/obsolete.jpg",under:l.target)
+            let e=try engine(l,.rclone(helper))
+            _=try e.verifyArchive([l.pair])
+            let cycle=UUID()
+            var sides:[MirrorEngine.ScanSide]=[]
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,onScan:{sides.append($0)},cycle:cycle)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(result.renamed,0)
+            XCTAssertEqual(result.createdDirectories,0)
+            XCTAssertEqual(result.updatedFiles,1)
+            XCTAssertEqual(result.newFiles,1)
+            XCTAssertEqual(result.deleted,1)
+            XCTAssertEqual(result.sourceTotals,ArchiveTotals(files:2,folders:1,bytes:5))
+            XCTAssertEqual(result.sourceTotalsComplete,true)
+            XCTAssertEqual(sides,[.source])
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(serverFolder+"/update.jpg")),Data([1,2,3]))
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(serverFolder+"/NEW.jpg")),Data([4,5]))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent(serverFolder+"/obsolete.jpg").path))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath:l.target.path).count,1)
+            let next=try sync(e,[l.pair]);XCTAssertEqual(next.copied,0);XCTAssertEqual(next.deleted,0)
+            let history=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.updated)
+            XCTAssertEqual(history.first?.sourceRelativePath,sourceFolder+"/UPDATE.jpg")
+            XCTAssertEqual(history.first?.path,serverFolder+"/update.jpg")
+        }
+        print("LITE_V013_EQUIVALENCE case_unicode=true source_totals=true no_destination_scan=true")
+    }
+    func testActualSMBIndependentDeletionWithFailedCopy()throws {
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let fm=FileManager.default
+            try write(Data([1,2,3]),"a-fail.jpg",under:l.source)
+            try write(Data([9,8,7]),"possible-move.jpg",under:l.target)
+            try write(Data([4,5,6,7,8,9]),"independent/old.jpg",under:l.target)
+            try write(Data([1]),"b-good.jpg",under:l.source)
+            let wrapper=l.base.appendingPathComponent("selective-error")
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            try ("#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in */a-fail.jpg) exit 7;; esac\nexec '"+escaped+"' \"$@\"\n").write(to:wrapper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+            let e=try engine(l,.rclone(wrapper))
+            _=try e.verifyArchive([l.pair])
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(result.errors,1)
+            XCTAssertEqual(result.copied,1)
+            XCTAssertEqual(result.deleted,2)
+            XCTAssertEqual(result.deferredDeletions,1)
+            XCTAssertTrue(fm.fileExists(atPath:l.target.appendingPathComponent("possible-move.jpg").path))
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("independent").path))
+        }
+        print("LITE_V013_INDEPENDENT_DELETE unrelated_deleted=true potential_move_preserved=true")
+    }
 }

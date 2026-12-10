@@ -68,6 +68,8 @@ jobs:
           grep -F 'LITE_RCLONE_OBSERVABILITY live_stats=true redacted_diagnostics=true no_false_confirmation=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_SMB_STAGING_POLICY native_blocked=true missing_rclone_no_fallback=true technical_folders_preserved=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V012_SMB changed_extras_deleted=true independent_copy_continues=true isolated_path_persistent=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V013_EQUIVALENCE case_unicode=true source_totals=true no_destination_scan=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V013_INDEPENDENT_DELETE unrelated_deleted=true potential_move_preserved=true' "$RUNNER_TEMP/lite-smb.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
@@ -86,10 +88,10 @@ jobs:
           bash Packaging/build-internal.sh dist
           rm -rf "$RUNNER_TEMP/lite-lab-key"
       - name: Verify Sparkle install and tamper rejection
-        run: bash Packaging/test-sparkle-signing.sh dist/MacSync-Lite-v0.1.2-universal.zip
+        run: bash Packaging/test-sparkle-signing.sh dist/MacSync-Lite-v0.1.3-universal.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: macsync-lite-internal-0.1.2
+          name: macsync-lite-internal-0.1.3
           path: |
             dist/*.dmg
             dist/*.zip

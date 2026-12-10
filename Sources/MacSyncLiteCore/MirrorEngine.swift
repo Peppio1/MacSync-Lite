@@ -756,6 +756,7 @@ public final class MirrorEngine {
         var result=MirrorResult()
         var plans:[Plan]=[]
         var sourceTotals=ArchiveTotals(),observedSourceIDs=Set<UUID>()
+        var allPlansComplete=true
         var capacities=try db.capacities()
         var activePath="",activeSource="",activeTarget=""
         do {
@@ -772,7 +773,7 @@ public final class MirrorEngine {
                     if cancelled(){throw SeedVerificationError.cancelled}
                     do{_=try pairs([config]);available.append(config)}
                     catch{
-                        result.errors+=1
+                        allPlansComplete=false;result.errors+=1
                         if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:config.source,destinationRoot:config.destination,message:"Coppia non disponibile: "+error.localizedDescription))}
                     }
                 }
@@ -800,7 +801,7 @@ public final class MirrorEngine {
                 } catch {
                     if !continueOnError || cancelled(){throw error}
                     try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
-                    result.errors+=1
+                    allPlansComplete=false;result.errors+=1
                     if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"Coppia sospesa: "+error.localizedDescription))}
                 }
             }
@@ -829,7 +830,7 @@ public final class MirrorEngine {
                             }
                             simulated=candidate
                         } catch {
-                            plan.heldPaths.insert(path);result.errors+=1
+                            plan.heldPaths.insert(path);plan.incompleteCopies.insert(path);result.errors+=1
                             if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:path,sourceRoot:plan.pair.source.path,destinationRoot:plan.pair.target.path,message:error.localizedDescription))}
                         }
                     }
@@ -877,7 +878,7 @@ public final class MirrorEngine {
             activeIntent=plan.config.id
         }
         var phase="preparazione"
-        let allowDeletes=mirrorEnabled && result.skippedUnstable==0 && result.errors==0
+        let allowDeletes=mirrorEnabled && (continueOnError ? allPlansComplete:result.skippedUnstable==0 && result.errors==0)
         let total=plans.reduce(0){$0+$1.directories.count+$1.copies.count+(allowDeletes ? $1.deletes.count:0)}
         let started=ProcessInfo.processInfo.systemUptime
         var completed=0,bytes:Int64=0
@@ -907,6 +908,7 @@ public final class MirrorEngine {
             guard continueOnError,!cancelled() else{throw error}
             try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
             result.errors+=1;completed+=1
+            if phase != "cancellazione" {plan.incompleteCopies.insert(path)}
             if let detail=event(.error,plan,path,message:details(phase+": "+error.localizedDescription)){try db.appendEvent(detail)}
             if let id=activeIntent {
                 try db.markQuiescent(id)
@@ -940,7 +942,7 @@ public final class MirrorEngine {
                 var failedDirectories=Set<String>()
                 func dependent(_ path:String)->Bool {failedDirectories.contains{path==$0 || path.hasPrefix($0+"/")} || plan.heldPaths.contains{related($0,path)}}
                 for path in plan.directories {
-                    if blockedPairs.contains(plan.config.id) || dependent(path){try skipped(plan,path,"Cartella dipendente da operazione non completata");continue}
+                    if blockedPairs.contains(plan.config.id) || dependent(path){plan.incompleteCopies.insert(path);try skipped(plan,path,"Cartella dipendente da operazione non completata");continue}
                     do {
                     diagnostics.removeAll(keepingCapacity:true)
                     phase="creazione cartella"
@@ -955,7 +957,7 @@ public final class MirrorEngine {
                     } catch {try handle(error,plan:&plan,path:path);if plan.target[path]==nil{failedDirectories.insert(path)}}
                 }
                 for path in plan.copies {
-                    if blockedPairs.contains(plan.config.id) || dependent(path){try skipped(plan,path,"Trasferimento dipendente da operazione non completata");continue}
+                    if blockedPairs.contains(plan.config.id) || dependent(path){plan.incompleteCopies.insert(path);try skipped(plan,path,"Trasferimento dipendente da operazione non completata");continue}
                     do {
                     diagnostics.removeAll(keepingCapacity:true)
                     phase="trasferimento file"
@@ -986,16 +988,51 @@ public final class MirrorEngine {
                 }
                 plans[index]=plan
             }
-            // Across mappings a failed or deferred copy can be the new
-            // location of a moved file. Suppress deletes for this cycle, not
-            // subsequent independent copies. Retry next cycle.
-            if mirrorEnabled && result.skippedUnstable==0 && result.errors==0 && result.skippedFailed==0 {
+            // Preserve a previous copy if a potentially corresponding new
+            // copy has not succeeded. Source inventories are authoritative;
+            // unknown/missing inventories still require a conservative hold.
+            // Compare only local snapshot/source metadata, never read SMB
+            // contents here. Same-size unrelated files can conservatively
+            // delay a deletion, but do not stop unrelated sizes/paths.
+            var pendingSizes=Set<Int64>(),pendingNames=Set<String>(),pendingProofs=Set<String>()
+            var unknownDependencies = !allPlansComplete || !blockedPairs.isEmpty
+            if continueOnError {
+                for plan in plans {
+                    let uncertain=plan.incompleteCopies.union(plan.heldPaths)
+                    for path in uncertain {
+                        if let stamp=plan.source[path],stamp.kind == .file {
+                            pendingSizes.insert(stamp.size)
+                            pendingNames.insert(WindowsPathSafety.folded((path as NSString).lastPathComponent))
+                            pendingProofs.insert("\(stamp.inode):\(stamp.birthSec):\(stamp.birthNS)")
+                        } else if plan.source[path]?.kind == .directory {
+                            // Include every descendant of a failed directory.
+                            for (child,stamp) in plan.source where stamp.kind == .file && child.hasPrefix(path+"/") {
+                                pendingSizes.insert(stamp.size)
+                                pendingNames.insert(WindowsPathSafety.folded((child as NSString).lastPathComponent))
+                                pendingProofs.insert("\(stamp.inode):\(stamp.birthSec):\(stamp.birthNS)")
+                            }
+                        } else {
+                            // A deferred prior copy whose source has since
+                            // vanished is unresolved, not evidence of a move.
+                            unknownDependencies=true
+                        }
+                    }
+                }
+            }
+            func potentialMove(_ plan:Plan,_ path:String)->Bool {
+                guard continueOnError,let old=plan.target[path],old.target.kind == .file else{return false}
+                if pendingSizes.contains(old.target.size) || pendingNames.contains(WindowsPathSafety.folded((path as NSString).lastPathComponent)){return true}
+                if let proof=old.sourceProof,pendingProofs.contains("\(proof.inode):\(proof.birthSec):\(proof.birthNS)"){return true}
+                return false
+            }
+            if mirrorEnabled && (continueOnError ? !unknownDependencies:result.skippedUnstable==0 && result.errors==0 && result.skippedFailed==0) {
                 for index in plans.indices {
                     var plan=plans[index]
                     var failedChildren=Set<String>()
                     for path in plan.deletes {
-                        if blockedPairs.contains(plan.config.id) || plan.heldPaths.contains(where:{related($0,path)}) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
-                            try skipped(plan,path,"Cancellazione dipendente da elemento non eliminato")
+                        if blockedPairs.contains(plan.config.id) || potentialMove(plan,path) || plan.heldPaths.contains(where:{related($0,path)}) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
+                            failedChildren.insert(path)
+                            try skipped(plan,path,"Cancellazione rimandata: possibile trasferimento correlato o elemento dipendente")
                             result.deferredDeletions+=1;continue
                         }
                         do {
