@@ -67,9 +67,18 @@ public enum StageTransferEngine {
                       launched: () -> Void = {}, progress: (Int64, Double) -> Void) throws {
         guard case .rcloneDirect(let executable) = self else { throw MountedCopyError.invalidMapping }
         guard shouldContinue() else { throw SeedVerificationError.cancelled }
-        let source = sourceRoot.resolvingSymlinksInPath().standardizedFileURL
-        let destination = destinationRoot.resolvingSymlinksInPath().standardizedFileURL
-        guard source.path != "/", destination.path != "/", !overlaps(source.path,destination.path) else {
+        // MirrorEngine supplies the canonical, bound roots. Never replace
+        // their paths with a newly resolved symlink destination. A path
+        // substitution after preflight must not redirect this manifest to
+        // another directory. The caller still verifies identities throughout
+        // the subprocess lifetime; this is not an atomic filesystem lock.
+        let source = sourceRoot.standardizedFileURL
+        let destination = destinationRoot.standardizedFileURL
+        guard source.isFileURL, destination.isFileURL,
+              source.path != "/", destination.path != "/",
+              exact(source.path,source.resolvingSymlinksInPath().standardizedFileURL.path),
+              exact(destination.path,destination.resolvingSymlinksInPath().standardizedFileURL.path),
+              !overlaps(source.path,destination.path) else {
             throw MountedCopyError.invalidMapping
         }
         let fm = FileManager.default
