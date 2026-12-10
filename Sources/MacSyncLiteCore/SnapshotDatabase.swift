@@ -387,7 +387,7 @@ final class SnapshotDatabase {
         try transaction {
             try requireNoBatch(id)
             guard try pending(id)==nil,try deferred(id).isEmpty,
-                  let binding=try binding(id),try isDirty(id)==false else {
+                  let binding=try self.binding(id),try isDirty(id)==false else {
                 throw LiteError.blocked("Snapshot o operazioni precedenti non riconciliati")
             }
             let index=try batchAliasIndex(id)
