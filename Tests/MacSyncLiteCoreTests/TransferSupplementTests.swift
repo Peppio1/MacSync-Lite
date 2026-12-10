@@ -1236,6 +1236,70 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testActualSMBBatchCrossPairMovePreservesOldMirrorUntilConfirmed()throws {
+        let (root,helper)=try smb()
+        try lab(root){a in try lab(root){b in
+            let fm=FileManager.default
+            let names=["album/a.jpg","album/b.jpg"]
+            let payload=Data(repeating:0x42,count:64*1024)
+            let pairs=[a.pair,b.pair]
+            try write(Data([1]),"stay.jpg",under:a.source)
+            try write(Data([2]),"stay.jpg",under:b.source)
+            for path in names {try write(payload,path,under:a.source)}
+            do {
+                let e=try engine(a,.rclone(helper))
+                _=try e.verifyArchive(pairs)
+                XCTAssertEqual(try sync(e,pairs).copied,4)
+            }
+            try fm.moveItem(at:a.source.appendingPathComponent("album"),to:b.source.appendingPathComponent("album"))
+            try write(Data([3,4,5]),"independent.jpg",under:a.source)
+            // Force a conflict after preflight while copying the moved
+            // directory to the second mapping. All actual transfers use
+            // the pinned Rclone executable, including the independent copy.
+            let wrapper=a.base.appendingPathComponent("cross-pair-batch-conflict")
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            let script="#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nif [ \"$1\" = copy ]; then\n  (set -C; printf x > \"$last/album/b.jpg\") || exit 9\nfi\nexec '"+escaped+"' \"$@\"\n"
+            try script.write(to:wrapper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+            let url=a.state.appendingPathComponent("snapshot.sqlite3")
+            var stamp:FileStamp?
+            do {
+                let e=try engine(a,.rclone(wrapper))
+                e.experimentalSMBBatches=true
+                let partial=try e.synchronize(pairs,mirrorEnabled:true,continueOnError:true)
+                XCTAssertEqual(partial.copied,2)
+                XCTAssertGreaterThan(partial.errors,0)
+                XCTAssertEqual(partial.deleted,0)
+                for path in names {
+                    XCTAssertEqual(try Data(contentsOf:a.target.appendingPathComponent(path)),payload)
+                }
+                XCTAssertEqual(try Data(contentsOf:a.target.appendingPathComponent("independent.jpg")),Data([3,4,5]))
+                XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent(names[0])),payload)
+                XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent(names[1])),Data([120]))
+                let db=try SnapshotDatabase(url)
+                XCTAssertTrue(try XCTUnwrap(db.isDirty(b.pair.id)))
+                XCTAssertFalse(try XCTUnwrap(db.isDirty(a.pair.id)))
+                XCTAssertEqual(try db.batch(b.pair.id).map(\.path),[names[1]])
+                stamp=try FileStamp(rawStat(b.target.appendingPathComponent(names[0])))
+            }
+            // Resolve the synthetic foreign object outside the engine.
+            try fm.removeItem(at:b.target.appendingPathComponent(names[1]))
+            let e=try engine(a,.rclone(helper))
+            e.experimentalSMBBatches=true
+            let resumed=try sync(e,pairs)
+            XCTAssertEqual(resumed.copied,1)
+            XCTAssertEqual(resumed.deleted,3)
+            XCTAssertEqual(try FileStamp(rawStat(b.target.appendingPathComponent(names[0]))),stamp)
+            for path in names {
+                XCTAssertEqual(try Data(contentsOf:b.target.appendingPathComponent(path)),payload)
+            }
+            XCTAssertFalse(fm.fileExists(atPath:a.target.appendingPathComponent("album").path))
+            XCTAssertFalse(try SnapshotDatabase(url).hasActiveBatch())
+            XCTAssertEqual(try sync(e,pairs).copied,0)
+            print("LITE_V015_BATCH_CROSS_PAIR_SMB old_mirror_preserved=true independent_copy=true conflict_preserved=true copy_before_delete=true no_recopy=true")
+        }}
+    }
+
     func testActualSMBBatchEndToEndTiming()throws {
         let (root,helper)=try smb()
         let names=(0..<24).map{String(format:"Album %02d/Photo à %02d.jpg",$0/6,$0)}
