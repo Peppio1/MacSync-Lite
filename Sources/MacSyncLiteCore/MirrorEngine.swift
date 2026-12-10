@@ -773,6 +773,35 @@ public final class MirrorEngine {
             // Simulate the real execution order before any server mutation.
             // No deletion credit: copies always precede mirror deletions.
             // An unknown capacity must not silently disable the 15% guard.
+            if continueOnError {
+                var simulated=capacities
+                let networkMissing=plans.contains{plan in
+                    let v=plan.pair.binding.target.volume
+                    return v.isNetworkVolume && !capacities.contains{$0.key==DestinationCapacity.key(for:v)}
+                }
+                for index in plans.indices {
+                    var plan=plans[index]
+                    let v=plan.pair.binding.target.volume,key=DestinationCapacity.key(for:v)
+                    for path in plan.directories+plan.copies {
+                        if plan.heldPaths.contains(where:{related($0,path)}){continue}
+                        do {
+                            if v.isNetworkVolume && networkMissing {throw LiteError.blocked("Capacità SMB non rilevata: eseguire Scansione destinazione")}
+                            var candidate=simulated
+                            if let incoming=plan.source[path],incoming.kind == .file {
+                                try DestinationCapacity.debit(&candidate,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.charge(size:incoming.size))
+                                try DestinationCapacity.releaseReplacement(&candidate,key:key,network:v.isNetworkVolume,incoming:incoming.size,previous:plan.target[path]?.target.size ?? 0)
+                            } else {
+                                try DestinationCapacity.debit(&candidate,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.overhead)
+                            }
+                            simulated=candidate
+                        } catch {
+                            plan.heldPaths.insert(path);result.errors+=1
+                            if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:path,sourceRoot:plan.pair.source.path,destinationRoot:plan.pair.target.path,message:error.localizedDescription))}
+                        }
+                    }
+                    plans[index]=plan
+                }
+            } else {
             var simulated=capacities
             // If any mounted SMB share has no observation, we cannot know
             // whether it aliases the same physical disk as another share.
@@ -792,6 +821,7 @@ public final class MirrorEngine {
                     try DestinationCapacity.debit(&simulated,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.charge(size:incoming))
                     try DestinationCapacity.releaseReplacement(&simulated,key:key,network:v.isNetworkVolume,incoming:incoming,previous:previous)
                 }
+            }
             }
         } catch {
             if let cycle {try? db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:activeSource,destinationRoot:activeTarget,message:error.localizedDescription))}

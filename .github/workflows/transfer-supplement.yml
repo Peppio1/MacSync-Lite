@@ -67,5 +67,6 @@ jobs:
           grep -F 'LITE_RCLONE_OBSERVABILITY live_stats=true redacted_diagnostics=true no_false_confirmation=true' "$RUNNER_TEMP/supplement.log"
           grep -F 'LITE_TARGETED_RECOVERY_SMB published_verified=true no_recopy=true no_destination_scan=true divergence_blocked=true capacity_preserved=true' "$RUNNER_TEMP/supplement.log"
           grep -F 'LITE_TARGETED_RECOVERY_LOCAL directory=true deletion=true unknown_process_blocked=true boot_identity=true' "$RUNNER_TEMP/supplement.log"
+          grep -F 'LITE_V012_SMB changed_extras_deleted=true independent_copy_continues=true isolated_path_persistent=true' "$RUNNER_TEMP/supplement.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh

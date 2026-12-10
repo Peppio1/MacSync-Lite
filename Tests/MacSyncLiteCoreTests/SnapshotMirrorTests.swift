@@ -385,4 +385,51 @@ final class SnapshotMirrorTests:XCTestCase {
         print("LITE_SMB_TRANSFER engine=rclone-direct snapshot_commit=per_operation")
         print("LITE_SMB_REAL passed=true")
     }
+
+    func testResetLeavesSynchronizedFilesUntouched()throws{
+        try lab{l in
+            try write("source","keep.jpg",l.source)
+            try write("target","keep.jpg",l.target)
+            do{
+                let engine=try engine(l)
+                _=try engine.verifyArchive([l.pair])
+            }
+            let fm=FileManager.default
+            try Data([1]).write(to:l.state.appendingPathComponent("settings.json"))
+            XCTAssertThrowsError(try LiteFactoryReset.schedule(in:l.state,configuredPaths:[l.base.path]))
+            try LiteFactoryReset.schedule(in:l.state,configuredPaths:[l.source.path,l.target.path])
+            XCTAssertTrue(try LiteFactoryReset.completeIfScheduled(in:l.state))
+            XCTAssertEqual(try read("keep.jpg",l.source),"source")
+            XCTAssertEqual(try read("keep.jpg",l.target),"target")
+            XCTAssertFalse(fm.fileExists(atPath:l.state.appendingPathComponent("snapshot.sqlite3").path))
+            XCTAssertFalse(fm.fileExists(atPath:l.state.appendingPathComponent("settings.json").path))
+            XCTAssertFalse(try LiteFactoryReset.completeIfScheduled(in:l.state))
+        }
+    }
+    func testUnavailablePairDoesNotBlockOtherCopies()throws{
+        try lab{l in try lab{other in
+            try write("first","first.jpg",l.source)
+            try write("other","second.jpg",other.source)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair,other.pair])
+            try FileManager.default.removeItem(at:other.target)
+            let delta=try e.synchronize([l.pair,other.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(delta.copied,1)
+            XCTAssertEqual(delta.errors,1)
+            XCTAssertEqual(try read("first.jpg",l.target),"first")
+        }}
+    }
+    func testConfigurableEmptySourceProtection()throws{
+        try lab{l in
+            try write("old","old.jpg",l.target)
+            let e=try engine(l)
+            _=try e.verifyArchive([l.pair])
+            let guarded=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(guarded.deleted,0)
+            XCTAssertEqual(guarded.deferredDeletions,1)
+            var protections=LiteMirrorProtection();protections.protectEmptySource=false
+            let allowed=try e.synchronize([l.pair],mirrorEnabled:true,protection:protections,continueOnError:true)
+            XCTAssertEqual(allowed.deleted,1)
+        }
+    }
 }

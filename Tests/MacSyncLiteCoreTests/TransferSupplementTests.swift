@@ -446,4 +446,64 @@ final class TransferSupplementTests:XCTestCase {
         }
         print("LITE_TARGETED_RECOVERY_LOCAL directory=true deletion=true unknown_process_blocked=true boot_identity=true")
     }
+
+    func testActualSMBAuthoritativeDeleteAndErrorIsolation()throws{
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let fm=FileManager.default
+            try write(Data([1]),"keep.jpg",under:l.source)
+            try write(Data([2]),"obsolete/old.jpg",under:l.target)
+            try write(Data([3]),"remove.jpg",under:l.target)
+            do{
+                let e=try engine(l,.rclone(helper))
+                _=try e.verifyArchive([l.pair])
+                // Both modified data and replaced inode remain eligible for
+                // mirror deletion because the exact source path is absent.
+                try write(Data([4,5,6]),"obsolete/old.jpg",under:l.target)
+                try fm.removeItem(at:l.target.appendingPathComponent("remove.jpg"))
+                try write(Data([8]),"remove.jpg",under:l.target)
+                let delta=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+                XCTAssertEqual(delta.deleted,3)
+                XCTAssertEqual(delta.errors,0)
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("obsolete").path))
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent("remove.jpg").path))
+            }
+            try write(Data([10,11,12]),"a-bad.jpg",under:l.source)
+            try write(Data([20,21,22]),"b-good.jpg",under:l.source)
+            let bad=l.base.appendingPathComponent("partial-helper")
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            let script="#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \"$last\" in */a-bad.jpg) printf x > \"$last\"; exit 7;; esac\nexec '"+escaped+"' \"$@\"\n"
+            try script.write(to:bad,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:bad.path)
+            let cycle=UUID()
+            do{
+                let e=try engine(l,.rclone(bad))
+                var sides:[MirrorEngine.ScanSide]=[]
+                let delta=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,onScan:{sides.append($0)},cycle:cycle)
+                XCTAssertEqual(delta.errors,1)
+                XCTAssertEqual(delta.copied,1)
+                XCTAssertTrue(sides.allSatisfy{$0 == .source})
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent("b-good.jpg")),Data([20,21,22]))
+                let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                XCTAssertEqual(try db.deferred(l.pair.id).map(\.path),["a-bad.jpg"])
+                XCTAssertNil(try db.pending(l.pair.id))
+                XCTAssertFalse(try XCTUnwrap(db.read(l.pair.id)).dirty)
+                XCTAssertEqual(try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.error).first?.path,"a-bad.jpg")
+            }
+            try write(Data([30]),"c-good.jpg",under:l.source)
+            do{
+                let e=try engine(l,.rclone(helper))
+                let next=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+                XCTAssertEqual(next.copied,1)
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent("c-good.jpg")),Data([30]))
+                let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                XCTAssertEqual(try db.deferred(l.pair.id).map(\.path),["a-bad.jpg"])
+                _=try e.scanDestinations([l.pair])
+                XCTAssertTrue(try db.deferred(l.pair.id).isEmpty)
+                XCTAssertEqual(try sync(e,[l.pair]).copied,1)
+                XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent("a-bad.jpg")),Data([10,11,12]))
+            }
+        }
+        print("LITE_V012_SMB changed_extras_deleted=true independent_copy_continues=true isolated_path_persistent=true")
+    }
 }
