@@ -883,7 +883,10 @@ public final class MirrorEngine {
             }
             // An outstanding batch for an unavailable or unconfigured pair
             // must not authorize deletions elsewhere, even with continuation.
-            if try db.hasActiveBatch(){allPlansComplete=false}
+            if try db.hasActiveBatch(){
+                guard continueOnError else{throw LiteError.blocked("Lotto pendente su coppia non riconciliata")}
+                allPlansComplete=false
+            }
             // Simulate the real execution order before any server mutation.
             // No deletion credit: copies always precede mirror deletions.
             // An unknown capacity must not silently disable the 15% guard.
