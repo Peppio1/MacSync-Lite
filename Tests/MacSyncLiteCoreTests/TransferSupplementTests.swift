@@ -702,7 +702,8 @@ final class TransferSupplementTests:XCTestCase {
             let noopSeconds=clock()-start
             XCTAssertEqual(noop.copied,0);XCTAssertEqual(noop.deleted,0)
             print("LITE_V014_TIMING scope=\(label) files=\(names.count) bytes=\(payload.count*names.count) scan_s=\(scanSeconds) audit_s=\(auditSeconds) sync_s=\(syncSeconds) noop_s=\(noopSeconds) average_bps=\(last?.transferBytesPerSecond ?? 0)")
-            // Isolated experiment only. No new batch engine is adopted.
+            // Exercise the new bounded batch transport in isolation.
+            // MirrorEngine does not use it until durable per-file recovery is proven.
             // Compare direct copyto per file with explicit file-list copy,
             // using the same data and volume, with no traverse or deletes.
             let single=l.target.appendingPathComponent("experiment-single")
@@ -714,15 +715,15 @@ final class TransferSupplementTests:XCTestCase {
                 try direct.copyDirect(source:l.source.appendingPathComponent(name),destination:single.appendingPathComponent(name),newFile:true,shouldContinue:{true},progress:{_,_ in})
             }
             let singleSeconds=clock()-start
-            let list=l.base.appendingPathComponent("exact-files.txt")
-            try (names.joined(separator:"\n")+"\n").write(to:list,atomically:true,encoding:.utf8)
+            let manifest=try RcloneNewFileBatch(names.map{.init(path:$0,size:Int64(payload.count))})
             func batch(_ target:URL)throws->Int32{
-                let process=Process()
-                process.executableURL=helper
-                process.arguments=["copy","--config","/dev/null","--files-from-raw",list.path,"--no-traverse","--ignore-times","--immutable","--transfers","1","--checkers","1","--retries","1","--low-level-retries","1","--multi-thread-streams","0","--local-no-clone","--buffer-size","16Mi","--",l.source.path,target.path]
-                process.environment=["PATH":"/usr/bin:/bin","LC_ALL":"en_US.UTF-8"]
-                process.standardOutput=FileHandle.nullDevice;process.standardError=FileHandle.nullDevice
-                try process.run();process.waitUntilExit();return process.terminationStatus
+                do {
+                    try direct.copyNewBatch(manifest,sourceRoot:l.source,destinationRoot:target,shouldContinue:{true},progress:{_,_ in})
+                    return 0
+                } catch let error as MountedCopyError {
+                    if case .rcloneFailed(let code)=error{return code}
+                    throw error
+                }
             }
             start=clock()
             let code=try batch(group)
@@ -737,9 +738,32 @@ final class TransferSupplementTests:XCTestCase {
             let independent=names.dropFirst().filter{(try? Data(contentsOf:conflict.appendingPathComponent($0)))==payload}.count
             print("LITE_V014_BATCH_EXPERIMENT scope=\(label) files=\(names.count) single_s=\(singleSeconds) batch_s=\(batchSeconds) exit=\(code) matching=\(matching) excluded=\(excluded) conflict_exit=\(failureCode) conflict_preserved=\(conflictPreserved) independent=\(independent)")
             XCTAssertEqual(code,0);XCTAssertEqual(matching,names.count);XCTAssertTrue(excluded)
-            // Negative result is a design constraint, not a production failure.
-            // Never adopt this experiment until per-file journal/recovery is proven.
+            XCTAssertNotEqual(failureCode,0)
+            XCTAssertTrue(conflictPreserved)
+            XCTAssertEqual(independent,names.count-1)
+            // Test the production transport primitive, not a production mirror batch.
         }
+    }
+
+    func testNewFileBatchRejectsUnsafeManifest() throws {
+        func manifest(_ paths:[String])throws->RcloneNewFileBatch {
+            try RcloneNewFileBatch(paths.map{.init(path:$0,size:1)})
+        }
+        let paths=["Album/ Foto à.jpg","Album/#literal.jpg"]
+        let valid=try manifest(paths)
+        XCTAssertEqual(valid.totalBytes,2)
+        XCTAssertEqual(valid.rawList,Data((paths.joined(separator:"\n")+"\n").utf8))
+        for bad in [["one.jpg"],["a.jpg","A.JPG"],["Album/a.jpg","album/b.jpg"],
+                    ["Album","Album/a.jpg"],["/outside.jpg","ok.jpg"],["../outside.jpg","ok.jpg"],
+                    ["a\nb.jpg","ok.jpg"],["a\rb.jpg","ok.jpg"],["a\\b.jpg","ok.jpg"],
+                    ["Album/.DS_Store","ok.jpg"],["Album/._hidden","ok.jpg"],
+                    [".macsync-lite-staging/a.jpg","ok.jpg"],["\u{FEFF}hidden.jpg","ok.jpg"]] {
+            XCTAssertThrowsError(try manifest(bad))
+        }
+        XCTAssertThrowsError(try manifest((0...RcloneNewFileBatch.maximumFiles).map{"\($0).jpg"}))
+        XCTAssertThrowsError(try RcloneNewFileBatch([.init(path:"a.jpg",size:RcloneNewFileBatch.maximumBytes),.init(path:"b.jpg",size:1)]))
+        XCTAssertThrowsError(try RcloneNewFileBatch([.init(path:"a.jpg",size:-1),.init(path:"b.jpg",size:1)]))
+        print("LITE_V015_BATCH_MANIFEST bounded=true literal=true aliases_rejected=true metadata_rejected=true")
     }
 
     func testActualSMBBriefRclonePerformanceExperiment()throws {
