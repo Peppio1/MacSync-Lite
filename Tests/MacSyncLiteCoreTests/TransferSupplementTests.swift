@@ -745,6 +745,90 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testNewFileBatchJournalDurableIndependentCompletion() throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["a.jpg","b.jpg","c.jpg"]
+            for name in names {try write(Data([1,2,3]),name,under:l.source)}
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let boot=UUID().uuidString
+            let intents=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:[:],bootSession:boot)
+            }
+            var expectedBudget:[DestinationCapacity]=[]
+            let initial=try SnapshotDatabase(url).capacities()
+            do {
+                let db=try SnapshotDatabase(url)
+                expectedBudget=initial
+                let v=try VolumeFingerprint.read(at:l.target)
+                for record in intents {
+                    try DestinationCapacity.debit(&expectedBudget,key:DestinationCapacity.key(for:v),network:false,amount:DestinationCapacity.charge(size:try XCTUnwrap(record.source).size))
+                }
+                try db.beginNewFileBatch(intents)
+                XCTAssertEqual(try db.batch(l.pair.id),intents)
+                XCTAssertEqual(try db.pending(l.pair.id),intents[0])
+                XCTAssertEqual(try db.capacities(),expectedBudget)
+                XCTAssertTrue(try XCTUnwrap(db.read(l.pair.id)).dirty)
+                XCTAssertThrowsError(try db.beginNewFileBatch(intents))
+                XCTAssertThrowsError(try db.complete(l.pair.id,path:names[0],entry:nil))
+                XCTAssertThrowsError(try db.markQuiescent(l.pair.id))
+                XCTAssertThrowsError(try db.completeBatchMember(l.pair.id,path:names[0],entry:nil,currentBoot:boot))
+                XCTAssertEqual(try db.capacities(),expectedBudget)
+            }
+            // Fresh connection; a simulated confirmed copy can be acknowledged
+            // out of order. Remaining intents and capacity survive a restart.
+            let db=try SnapshotDatabase(url)
+            XCTAssertTrue(try db.hasActiveBatch())
+            XCTAssertEqual(try db.batch(l.pair.id),intents)
+            do {
+                let e=try engine(l,.native)
+                XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+                XCTAssertThrowsError(try e.verifyArchive([l.pair]))
+            }
+            try db.markBatchQuiescent(l.pair.id)
+            let record=intents[1]
+            let src=l.source.appendingPathComponent(record.path)
+            let dst=l.target.appendingPathComponent(record.path)
+            try fm.copyItem(at:src,to:dst)
+            let stamp=try FileStamp(rawStat(dst))
+            let proof=try XCTUnwrap(record.source)
+            let entry=SnapshotEntry(target:stamp,sourceProof:proof)
+            let cycle=UUID()
+            let detail=LiteFileEvent(cycle:cycle,kind:.new,path:record.path,bytes:stamp.size)
+            XCTAssertThrowsError(try db.completeBatchMember(l.pair.id,path:record.path,entry:SnapshotEntry(target:stamp,sourceProof:nil),currentBoot:boot))
+            try db.completeBatchMember(l.pair.id,path:record.path,entry:entry,event:detail,currentBoot:boot)
+            XCTAssertEqual(try db.batch(l.pair.id).map(\.path),[names[0],names[2]])
+            XCTAssertEqual(try XCTUnwrap(db.read(l.pair.id)).entries[record.path],entry)
+            XCTAssertTrue(try XCTUnwrap(db.read(l.pair.id)).dirty)
+            XCTAssertEqual(try db.events(cycle:cycle,kind:.new,query:"",offset:0,limit:10),[detail])
+            XCTAssertThrowsError(try db.completeBatchMember(l.pair.id,path:record.path,entry:entry,currentBoot:boot))
+            for path in [names[0],names[2]] {
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(path).path))
+                try db.completeBatchMember(l.pair.id,path:path,entry:nil,currentBoot:boot)
+            }
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertNil(try db.pending(l.pair.id))
+            XCTAssertFalse(try XCTUnwrap(db.read(l.pair.id)).dirty)
+            XCTAssertEqual(try db.capacities(),expectedBudget)
+            // Exhausted budget must fail atomically without persisting intents.
+            var low=expectedBudget
+            for index in low.indices {low[index].estimatedFreeBytes=low[index].reserveBytes}
+            try db.saveCapacities(low)
+            XCTAssertThrowsError(try db.beginNewFileBatch([intents[0],intents[2]]))
+            XCTAssertEqual(try db.capacities(),low)
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.read(l.pair.id)).dirty)
+            print("LITE_V015_BATCH_JOURNAL durable=true independent=true dirty_until_last=true capacity_atomic=true legacy_blocked=true")
+        }
+    }
+
     func testNewFileBatchRejectsUnsafeManifest() throws {
         func manifest(_ paths:[String])throws->RcloneNewFileBatch {
             try RcloneNewFileBatch(paths.map{.init(path:$0,size:1)})
