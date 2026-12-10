@@ -701,11 +701,10 @@ final class TransferSupplementTests:XCTestCase {
                     source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
                     sourceParents:["Album":ancestor],bootSession:boot)
             }
-            let scratch=pair.target.appendingPathComponent(LiteScanner.staging,isDirectory:true)
-            let workspace=scratch.appendingPathComponent(UUID().uuidString,isDirectory:true)
-            try fm.createDirectory(at:workspace,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-            let scratchStamp=try FileStamp(rawStat(scratch))
-            let workspaceStamp=try FileStamp(rawStat(workspace))
+            let owned=try LocalBatchWorkspace.create(pair:pair,check:{try pair.verify()})
+            let workspace=owned.url
+            let scratchStamp=owned.scratchStamp
+            let workspaceStamp=owned.stamp
             let manifest=try BatchPreflight.validate(records,pair:pair,snapshot:snapshot,check:{try pair.verify()})
             try db.beginNewFileBatch(records)
             let transfer=StageTransferEngine.rcloneDirect(URL(fileURLWithPath:helper))
@@ -716,6 +715,8 @@ final class TransferSupplementTests:XCTestCase {
                 XCTAssertEqual(try Data(contentsOf:workspace.appendingPathComponent(name)),payload)
             }
             try db.markBatchQuiescent(l.pair.id)
+            let captured=try owned.captureDirectories(manifest,check:{try pair.verify()})
+            XCTAssertEqual(Set(captured.keys),["Album"])
             func publish(_ record:MutationIntent)throws->SnapshotEntry {
                 try LocalBatchPublication.publish(record,pair:pair,workspace:workspace,
                     workspaceStamp:workspaceStamp,scratchStamp:scratchStamp,snapshot:snapshot,
@@ -739,6 +740,16 @@ final class TransferSupplementTests:XCTestCase {
                 XCTAssertFalse(fm.fileExists(atPath:workspace.appendingPathComponent(name).path))
             }
             XCTAssertEqual(try FileStamp(rawStat(l.target.appendingPathComponent(names[0]))),first.target)
+            // Unknown entries are never removed, even in a private workspace.
+            let unknown=workspace.appendingPathComponent("unknown.jpg")
+            try Data([7,8,9]).write(to:unknown)
+            XCTAssertFalse(try owned.pruneEmptyDirectories(captured,check:{try pair.verify()}))
+            XCTAssertEqual(try Data(contentsOf:unknown),Data([7,8,9]))
+            XCTAssertFalse(fm.fileExists(atPath:workspace.appendingPathComponent("Album").path))
+            try fm.removeItem(at:unknown)
+            XCTAssertTrue(try owned.pruneEmptyDirectories(captured,check:{try pair.verify()}))
+            XCTAssertFalse(fm.fileExists(atPath:workspace.path))
+            print("LITE_V015_BATCH_LOCAL_WORKSPACE owned=true empty_only=true unknown_preserved=true no_recursive_delete=true")
             print("LITE_V015_BATCH_LOCAL_PUBLICATION rclone_staging=true exclusive=true conflict_preserved=true journal_cleared=true")
         }
     }
