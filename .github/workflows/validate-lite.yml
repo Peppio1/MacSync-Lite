@@ -3,22 +3,16 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - 'Tests/MacSyncLiteCoreTests/TransferSupplementTests.swift'
-      - '.github/workflows/transfer-supplement.yml'
       - 'README.md'
-      - 'docs/ARCHITECTURE.md'
-      - '.github/workflows/publish-lite-v010.yml'
-      - '.github/workflows/publish-lite-v011.yml'
-      - '.github/workflows/publish-lite-v012.yml'
-      - '.github/workflows/publish-lite-v013.yml'
-      - 'docs/RELEASE_v0.1.3.md'
-      - 'docs/RELEASE_v0.1.2.md'
-      - 'docs/RELEASE_v0.1.1.md'
-      - 'docs/RELEASE_v0.1.0.md'
+      - 'docs/**'
+      - '.github/release-authorization.json'
+      - '.github/workflows/publish-lite.yml'
+      - '.github/workflows/publish-lite-v*.yml'
+      - '.github/workflows/transfer-supplement.yml'
+      - '.github/workflows/original-ui-reference.yml'
       - '.github/workflows/validate-lite.yml'
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
-      - '.github/workflows/original-ui-reference.yml'
   workflow_dispatch:
 concurrency:
   group: lite-validation-${{ github.ref }}
@@ -47,6 +41,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Compare original transfer arguments and pinned Rclone packaging
+        run: |
+          set -euo pipefail
+          git init --quiet "$RUNNER_TEMP/macsync-original"
+          git -C "$RUNNER_TEMP/macsync-original" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Public.git fb867dc6f723e93e8a9e88c654f306e6f05c274e
+          git -C "$RUNNER_TEMP/macsync-original" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/macsync-original" rev-parse HEAD)" = fb867dc6f723e93e8a9e88c654f306e6f05c274e
+          cmp Packaging/prepare-rclone.sh "$RUNNER_TEMP/macsync-original/Packaging/prepare-rclone.sh"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          original=(Path(os.environ['RUNNER_TEMP'])/'macsync-original/Sources/MacSyncCore/StageTransferEngine.swift').read_text()
+          lite=Path('Sources/MacSyncLiteCore/StageTransferEngine.swift').read_text()
+          def shared(s):
+              return s[s.index('    static func directArguments'):].strip()
+          assert shared(original)==shared(lite), 'Direct transfer implementation differs'
+          print('LITE_TRANSFER_PARITY direct_implementation=true rclone_package=true')
+          PY
       - name: Install Samba binary package
         timeout-minutes: 8
         env:
@@ -82,6 +94,13 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Read package version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Packaging/Info.plist)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Build isolated universal app
         run: |
           set -euo pipefail
@@ -90,10 +109,10 @@ jobs:
           bash Packaging/build-internal.sh dist
           rm -rf "$RUNNER_TEMP/lite-lab-key"
       - name: Verify Sparkle install and tamper rejection
-        run: bash Packaging/test-sparkle-signing.sh dist/MacSync-Lite-v0.1.3-universal.zip
+        run: bash Packaging/test-sparkle-signing.sh "dist/MacSync-Lite-v${{ steps.version.outputs.value }}-universal.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: macsync-lite-internal-0.1.3
+          name: macsync-lite-internal-${{ steps.version.outputs.value }}
           path: |
             dist/*.dmg
             dist/*.zip

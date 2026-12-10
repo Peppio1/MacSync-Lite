@@ -41,6 +41,8 @@ lipo "$app/Contents/Frameworks/Sparkle.framework/Sparkle" -verify_arch arm64 x86
 otool -L "$app/Contents/MacOS/MacSyncLite" | grep -q '@rpath/Sparkle.framework/Versions/B/Sparkle'
 cp Packaging/Info.plist "$app/Contents/Info.plist"
 info="$app/Contents/Info.plist"
+version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$info")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 /usr/libexec/PlistBuddy -c "Add SUPublicEDKey string $public" "$info"
 /usr/libexec/PlistBuddy -c "Set MacSyncLiteProductionTrust $production" "$info"
 printf '%s\n' "$production" > "$out/production-trust.txt"
@@ -57,10 +59,10 @@ codesign --force --sign - "$app/Contents/Helpers/rclone"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist")" = com.peppio1.macsync-lite
-ditto -c -k --sequesterRsrc --keepParent "$app" "$out/MacSync-Lite-v0.1.3-universal.zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$out/MacSync-Lite-v$version-universal.zip"
 mkdir "$scratch/dmg"
 ditto "$app" "$scratch/dmg/MacSync-Lite.app"
 ln -s /Applications "$scratch/dmg/Applications"
-hdiutil create -volname "MacSync-Lite" -srcfolder "$scratch/dmg" -format UDZO "$out/MacSync-Lite-v0.1.3-universal.dmg"
-hdiutil verify "$out/MacSync-Lite-v0.1.3-universal.dmg"
-(cd "$out" && shasum -a 256 MacSync-Lite-v0.1.3-universal.{zip,dmg} > SHA256SUMS)
+hdiutil create -volname "MacSync-Lite" -srcfolder "$scratch/dmg" -format UDZO "$out/MacSync-Lite-v$version-universal.dmg"
+hdiutil verify "$out/MacSync-Lite-v$version-universal.dmg"
+(cd "$out" && shasum -a 256 MacSync-Lite-v$version-universal.{zip,dmg} > SHA256SUMS)
