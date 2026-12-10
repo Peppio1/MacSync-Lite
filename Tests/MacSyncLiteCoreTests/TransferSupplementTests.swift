@@ -15,7 +15,17 @@ final class TransferSupplementTests:XCTestCase {
         let base=fm.temporaryDirectory.appendingPathComponent("lite-transfer-"+UUID().uuidString).resolvingSymlinksInPath()
         let source=base.appendingPathComponent("source"),target=(root ?? base).appendingPathComponent("lite-transfer-"+UUID().uuidString)
         let l=Lab(base:base,source:source,target:target,state:base.appendingPathComponent("state"),pair:MirrorPair(source:source.path,destination:target.path))
-        defer {try? fm.removeItem(at:l.target);try? fm.removeItem(at:base)}
+        if let root {
+            guard try VolumeFingerprint.read(at:root).fileSystem.lowercased()=="smbfs" else {
+                throw LiteError.blocked("Required genuine SMB fixture is not mounted")
+            }
+        }
+        defer {
+            if root == nil || (try? VolumeFingerprint.read(at:root!).fileSystem.lowercased())=="smbfs" {
+                try? fm.removeItem(at:l.target)
+            }
+            try? fm.removeItem(at:base)
+        }
         for path in [l.source,l.target,l.state]{try fm.createDirectory(at:path,withIntermediateDirectories:true)}
         try body(l)
     }
@@ -55,7 +65,9 @@ final class TransferSupplementTests:XCTestCase {
             throw XCTSkip("Disposable SMB fixture not requested")
         }
         let root=URL(fileURLWithPath:mount,isDirectory:true)
-        XCTAssertEqual(try VolumeFingerprint.read(at:root).fileSystem.lowercased(),"smbfs")
+        guard try VolumeFingerprint.read(at:root).fileSystem.lowercased()=="smbfs" else {
+            throw LiteError.blocked("Required genuine SMB fixture is not mounted")
+        }
         return (root,URL(fileURLWithPath:helper))
     }
     func testOriginalTransferArgumentsAndStats(){
