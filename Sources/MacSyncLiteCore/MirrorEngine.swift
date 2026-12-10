@@ -354,6 +354,7 @@ public final class MirrorEngine {
         let directories:[String]
         let copies:[String]
         let deletes:[String]
+        var heldPaths:Set<String>=[]
     }
     private func intent(_ plan:Plan,_ path:String,_ kind:MutationIntent.Kind)->MutationIntent {
         var ancestors:[String:FileStamp]=[:],prefix=""
@@ -440,6 +441,33 @@ public final class MirrorEngine {
             }
             result.recoveredOperations+=1
         }
+    }
+    private func related(_ a:String,_ b:String)->Bool {
+        let x=a.split(separator:"/").map{WindowsPathSafety.comparisonFold(String($0))}.joined(separator:"/")
+        let y=b.split(separator:"/").map{WindowsPathSafety.comparisonFold(String($0))}.joined(separator:"/")
+        return x==y || x.hasPrefix(y+"/") || y.hasPrefix(x+"/")
+    }
+    /// Retry previously isolated errors before planning. A crash while
+    /// promoting a record leaves the original in-flight protection intact.
+    private func recoverForContinuation(_ config:MirrorPair,_ pair:BoundPair,cancelled:()->Bool,onProgress:(LiteProgress)->Void,cycle:UUID?,result:inout MirrorResult)throws->Set<String> {
+        var held=Set<String>()
+        func isolate(_ error:Error)throws {
+            if cancelled(){throw error}
+            try check(pair,cancelled)
+            guard let intent=try db.pending(config.id),intent.safeToInspect(currentBoot:bootSession) else{throw error}
+            try db.markQuiescent(config.id)
+            try db.deferPending(config.id)
+            held.insert(intent.path);result.errors+=1
+            if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:intent.path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"Percorso isolato: "+error.localizedDescription))}
+        }
+        let deferred=try db.deferred(config.id)
+        do{try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)}catch{try isolate(error)}
+        for intent in deferred {
+            if held.contains(where:{related($0,intent.path)}){held.insert(intent.path);continue}
+            try db.promoteDeferred(intent)
+            do{try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)}catch{try isolate(error)}
+        }
+        return held
     }
     private func shallow(_ a:String,_ b:String)->Bool {
         let x=a.split(separator:"/").count,y=b.split(separator:"/").count
@@ -685,19 +713,47 @@ public final class MirrorEngine {
         var capacities=try db.capacities()
         var activePath="",activeSource="",activeTarget=""
         do {
-            for (config,pair) in try pairs(configuration) {
+            let eligible:[(MirrorPair,BoundPair)]
+            if continueOnError {
+                let configured=configuration.filter(\.isComplete)
+                guard !configured.isEmpty,Set(configuration.map(\.id)).count==configuration.count else{throw MountedCopyError.invalidMapping}
+                let roots=configured.flatMap{[$0.source,$0.destination]}.map{canonical($0).path}
+                for i in roots.indices {for j in roots.indices where j<i {
+                    guard !overlaps(roots[i],roots[j]) else{throw MountedCopyError.invalidMapping}
+                }}
+                var available:[MirrorPair]=[]
+                for config in configured {
+                    if cancelled(){throw SeedVerificationError.cancelled}
+                    do{_=try pairs([config]);available.append(config)}
+                    catch{
+                        result.errors+=1
+                        if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:config.source,destinationRoot:config.destination,message:"Coppia non disponibile: "+error.localizedDescription))}
+                    }
+                }
+                eligible=available.isEmpty ? []:try pairs(available)
+            } else {eligible=try pairs(configuration)}
+            for (config,pair) in eligible {
                 activeSource=pair.source.path;activeTarget=pair.target.path
                 // SMB requires direct Rclone for every mutation. No native fallback,
                 // even if an internal diagnostic override is enabled.
-                if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
-                    throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
-                }
                 do {
-                    try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
-                    plans.append(try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,protection:protection,continueOnError:continueOnError,onProgress:onProgress,cycle:cycle))
+                    if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
+                        throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
+                    }
+                    let held:Set<String>
+                    if continueOnError {
+                        held=try recoverForContinuation(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
+                    } else {
+                        guard try db.deferred(config.id).isEmpty else{throw LiteError.blocked("Percorsi isolati: eseguire sincronizzazione con recupero o Scansione destinazione")}
+                        try recover(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
+                        held=[]
+                    }
+                    var plan=try prepare(config,pair,cancelled,onScan,&result,mirrorEnabled:mirrorEnabled,rectifyNames:rectifyNames,protection:protection,continueOnError:continueOnError,onProgress:onProgress,cycle:cycle)
+                    plan.heldPaths=held
+                    plans.append(plan)
                 } catch {
                     if !continueOnError || cancelled(){throw error}
-                    try check(pair,cancelled)
+                    try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
                     result.errors+=1
                     if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"Coppia sospesa: "+error.localizedDescription))}
                 }
@@ -716,10 +772,10 @@ public final class MirrorEngine {
             for plan in plans {
                 activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
                 let v=plan.pair.binding.target.volume,key=DestinationCapacity.key(for:v)
-                for _ in plan.directories {
+                for path in plan.directories where !plan.heldPaths.contains(where:{related($0,path)}) {
                     try DestinationCapacity.debit(&simulated,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.overhead)
                 }
-                for path in plan.copies {
+                for path in plan.copies where !plan.heldPaths.contains(where:{related($0,path)}) {
                     let incoming=plan.source[path]!.size,previous=plan.target[path]?.target.size ?? 0
                     try DestinationCapacity.debit(&simulated,key:key,network:v.isNetworkVolume,amount:DestinationCapacity.charge(size:incoming))
                     try DestinationCapacity.releaseReplacement(&simulated,key:key,network:v.isNetworkVolume,incoming:incoming,previous:previous)
@@ -783,8 +839,14 @@ public final class MirrorEngine {
                     if let saved=try read(plan.config,plan.pair),!saved.dirty {plan.target=saved.entries}
                     else {blockedPairs.insert(plan.config.id)}
                 } catch {
-                    blockedPairs.insert(plan.config.id)
-                    if let detail=event(.error,plan,path,message:"Esito non confermato; coppia sospesa: "+error.localizedDescription){try db.appendEvent(detail)}
+                    // When the roots remain bound, preserve the unresolved
+                    // intent separately. Independent paths are still safe.
+                    do {
+                        try check(plan.pair,cancelled)
+                        try db.deferPending(id)
+                        plan.heldPaths.insert(path)
+                        if let detail=event(.skipped,plan,path,message:"Esito non confermato; percorso isolato: "+error.localizedDescription){try db.appendEvent(detail)}
+                    } catch {blockedPairs.insert(plan.config.id)}
                 }
                 activeIntent=nil
             }
@@ -800,7 +862,7 @@ public final class MirrorEngine {
             for index in plans.indices {
                 var plan=plans[index]
                 var failedDirectories=Set<String>()
-                func dependent(_ path:String)->Bool {failedDirectories.contains{path==$0 || path.hasPrefix($0+"/")}}
+                func dependent(_ path:String)->Bool {failedDirectories.contains{path==$0 || path.hasPrefix($0+"/")} || plan.heldPaths.contains{related($0,path)}}
                 for path in plan.directories {
                     if blockedPairs.contains(plan.config.id) || dependent(path){try skipped(plan,path,"Cartella dipendente da operazione non completata");continue}
                     do {
@@ -856,7 +918,7 @@ public final class MirrorEngine {
                     var plan=plans[index]
                     var failedChildren=Set<String>()
                     for path in plan.deletes {
-                        if blockedPairs.contains(plan.config.id) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
+                        if blockedPairs.contains(plan.config.id) || plan.heldPaths.contains(where:{related($0,path)}) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
                             try skipped(plan,path,"Cancellazione dipendente da elemento non eliminato")
                             result.deferredDeletions+=1;continue
                         }

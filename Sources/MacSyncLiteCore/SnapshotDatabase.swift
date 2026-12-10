@@ -25,6 +25,7 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_deferred(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,payload BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_pending(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE,payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_capacity(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
@@ -137,6 +138,7 @@ final class SnapshotDatabase {
                 try done(s)
             }
             try clearPending(id)
+            try statement("DELETE FROM lite_deferred WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
             try statement("DELETE FROM lite_entry WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
             try statement("INSERT INTO lite_entry VALUES(?,?,?)"){s in
                 let encoder=JSONEncoder()
@@ -192,6 +194,39 @@ final class SnapshotDatabase {
         guard var intent=try pending(id) else{return}
         intent.quiescent=true
         try storePending(intent)
+    }
+    func deferred(_ id:UUID)throws->[MutationIntent] {
+        try statement("SELECT payload FROM lite_deferred WHERE pair=? ORDER BY path"){s in
+            try bind(id.uuidString,1,s)
+            var rows:[MutationIntent]=[]
+            while true{
+                let rc=sqlite3_step(s)
+                if rc==SQLITE_DONE{return rows}
+                guard rc==SQLITE_ROW else{throw failure()}
+                rows.append(try JSONDecoder().decode(MutationIntent.self,from:blob(s,0)))
+            }
+        }
+    }
+    /// A quiescent but unresolved path is not a pending worker. Retain the
+    /// exact intent and block only related paths; never discard its evidence.
+    func deferPending(_ id:UUID)throws {
+        try transaction {
+            guard let intent=try pending(id),intent.quiescent else{throw LiteError.blocked("Processo precedente non confermato come terminato")}
+            try statement("INSERT OR REPLACE INTO lite_deferred(pair,path,payload) VALUES(?,?,?)"){s in
+                try bind(id.uuidString,1,s);try bind(intent.path,2,s);try bind(JSONEncoder().encode(intent),3,s);try done(s)
+            }
+            try clearPending(id);try dirty(id,false)
+        }
+    }
+    func promoteDeferred(_ intent:MutationIntent)throws {
+        try transaction {
+            guard intent.quiescent,try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in corso")}
+            try statement("DELETE FROM lite_deferred WHERE pair=? AND path=?"){s in
+                try bind(intent.pair.uuidString,1,s);try bind(intent.path,2,s);try done(s)
+                guard sqlite3_changes(db)==1 else{throw failure()}
+            }
+            try storePending(intent);try dirty(intent.pair,true)
+        }
     }
     func beginMutation(_ intent:MutationIntent,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
