@@ -757,7 +757,7 @@ final class TransferSupplementTests:XCTestCase {
             }
             try localFixtureBudget(l)
             let url=l.state.appendingPathComponent("snapshot.sqlite3")
-            let boot=UUID().uuidString
+            let boot=MutationIntent.currentBootSession()
             let intents=try names.map{path in
                 MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
                     source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
@@ -945,6 +945,52 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
             XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[0]).path))
             print("LITE_V015_BATCH_PREFLIGHT exact=true changed_source_rejected=true conflict_preserved=true read_only=true")
+        }
+    }
+
+    func testSynchronizeRecoversStoppedBatchWithoutDestinationScan() throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg"]
+            let payload=Data([1,2,3])
+            for name in names {try write(payload,name,under:l.source)}
+            try fm.createDirectory(at:l.target.appendingPathComponent("Album"),withIntermediateDirectories:true)
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let boot=MutationIntent.currentBootSession()
+            let ancestor=try FileStamp(rawStat(l.source.appendingPathComponent("Album")))
+            let records=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:["Album":ancestor],bootSession:boot)
+            }
+            let db=try SnapshotDatabase(url)
+            try db.beginNewFileBatch(records)
+            let completed=l.target.appendingPathComponent(names[0])
+            try fm.copyItem(at:l.source.appendingPathComponent(names[0]),to:completed)
+            let stamp=try FileStamp(rawStat(completed))
+            do {
+                let e=try engine(l,.native)
+                XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true))
+                XCTAssertThrowsError(try e.verifyArchive([l.pair]))
+            }
+            try db.markBatchQuiescent(l.pair.id)
+            let e=try engine(l,.native)
+            let result=try sync(e,[l.pair],cycle:UUID())
+            XCTAssertEqual(result.recoveredOperations,1)
+            XCTAssertEqual(result.copied,2)
+            XCTAssertEqual(result.newFiles,2)
+            XCTAssertEqual(result.deleted,0)
+            XCTAssertEqual(try FileStamp(rawStat(completed)),stamp)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[1])),payload)
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            print("LITE_V015_BATCH_SYNC_RECOVERY no_destination_scan=true no_recopy=true missing_replanned=true worker_blocked=true")
         }
     }
 
