@@ -27,6 +27,7 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_deferred(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,payload BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_pending(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE,payload BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_batch(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE,payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_capacity(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS lite_event_cycle_kind ON lite_event(cycle,kind,id);
@@ -74,6 +75,7 @@ final class SnapshotDatabase {
     func rebind(_ changes:[(UUID,PairBinding,PairBinding)])throws {
         try transaction {
             for (id,old,new) in changes {
+                try requireNoBatch(id)
                 guard try binding(id)==old else{throw LiteError.blocked("Snapshot modificato durante il rimontaggio")}
                 try statement("UPDATE lite_pair SET binding=? WHERE id=?"){s in
                     try bind(JSONEncoder().encode(new),1,s);try bind(id.uuidString,2,s);try done(s)
@@ -132,6 +134,7 @@ final class SnapshotDatabase {
     }
     func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry])throws {
         try transaction {
+            try requireNoBatch(id)
             try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(binding),2,s)
                 guard sqlite3_bind_double(s,3,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
@@ -191,6 +194,7 @@ final class SnapshotDatabase {
         try statement("DELETE FROM lite_pending WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
     }
     func markQuiescent(_ id:UUID)throws {
+        try requireNoBatch(id)
         guard var intent=try pending(id) else{return}
         intent.quiescent=true
         try storePending(intent)
@@ -211,6 +215,7 @@ final class SnapshotDatabase {
     /// exact intent and block only related paths; never discard its evidence.
     func deferPending(_ id:UUID)throws {
         try transaction {
+            try requireNoBatch(id)
             guard let intent=try pending(id),intent.quiescent else{throw LiteError.blocked("Processo precedente non confermato come terminato")}
             try statement("INSERT OR REPLACE INTO lite_deferred(pair,path,payload) VALUES(?,?,?)"){s in
                 try bind(id.uuidString,1,s);try bind(intent.path,2,s);try bind(JSONEncoder().encode(intent),3,s);try done(s)
@@ -220,6 +225,7 @@ final class SnapshotDatabase {
     }
     func promoteDeferred(_ intent:MutationIntent)throws {
         try transaction {
+            try requireNoBatch(intent.pair)
             guard intent.quiescent,try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in corso")}
             try statement("DELETE FROM lite_deferred WHERE pair=? AND path=?"){s in
                 try bind(intent.pair.uuidString,1,s);try bind(intent.path,2,s);try done(s)
@@ -228,8 +234,117 @@ final class SnapshotDatabase {
             try storePending(intent);try dirty(intent.pair,true)
         }
     }
+    /// Durable in-flight batch only, not a queue of future sync events.
+    /// The legacy pending row mirrors the first outstanding member; dirty
+    /// stays true until every member is individually reconciled.
+    func batch(_ id:UUID)throws->[MutationIntent] {
+        try statement("SELECT payload FROM lite_batch WHERE pair=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return []}
+            guard rc==SQLITE_ROW else{throw failure()}
+            let rows=try JSONDecoder().decode([MutationIntent].self,from:blob(s,0))
+            guard !rows.isEmpty,rows.allSatisfy({$0.pair==id}) else{throw LiteError.blocked("Journal lotto non valido")}
+            return rows
+        }
+    }
+    func hasActiveBatch()throws->Bool {
+        try statement("SELECT 1 FROM lite_batch LIMIT 1"){s in
+            let rc=sqlite3_step(s)
+            guard rc==SQLITE_ROW || rc==SQLITE_DONE else{throw failure()}
+            return rc==SQLITE_ROW
+        }
+    }
+    private func requireNoBatch(_ id:UUID)throws {
+        guard try batch(id).isEmpty else{throw LiteError.blocked("Lotto precedente ancora in verifica")}
+    }
+    private func storeBatch(_ id:UUID,_ rows:[MutationIntent])throws {
+        if rows.isEmpty {
+            try statement("DELETE FROM lite_batch WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
+            try clearPending(id)
+            try dirty(id,false)
+        } else {
+            try statement("INSERT OR REPLACE INTO lite_batch(pair,payload) VALUES(?,?)"){s in
+                try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(rows),2,s);try done(s)
+            }
+            try storePending(rows[0])
+            try dirty(id,true)
+        }
+    }
+    /// Reserve capacity and persist ALL intents in a single FULL transaction
+    /// before launching Rclone. No filesystem mutation is performed here.
+    func beginNewFileBatch(_ intents:[MutationIntent])throws {
+        guard let first=intents.first else{throw MountedCopyError.invalidMapping}
+        let id=first.pair
+        let manifest=try RcloneNewFileBatch(intents.map{record in
+            guard record.pair==id,record.kind == .copy,record.previous==nil,
+                  !record.quiescent,record.bootSession==first.bootSession,
+                  let source=record.source,source.kind == .file,
+                  exact(record.originalSourcePath ?? record.path,record.path) else {
+                throw MountedCopyError.invalidMapping
+            }
+            return .init(path:record.path,size:source.size)
+        })
+        try transaction {
+            try requireNoBatch(id)
+            guard try pending(id)==nil,try deferred(id).isEmpty,
+                  let saved=try read(id),!saved.dirty else {
+                throw LiteError.blocked("Snapshot o operazioni precedenti non riconciliati")
+            }
+            let existing=Set(saved.entries.keys.map{WindowsPathSafety.comparisonFold($0)})
+            guard manifest.items.allSatisfy({!existing.contains(WindowsPathSafety.comparisonFold($0.path))}) else {
+                throw MountedCopyError.destinationConflict
+            }
+            var budget=try capacities()
+            let volume=saved.binding.target.volume
+            for item in manifest.items {
+                try DestinationCapacity.debit(&budget,key:DestinationCapacity.key(for:volume),network:volume.isNetworkVolume,amount:DestinationCapacity.charge(size:item.size))
+            }
+            try storeBatch(id,intents)
+            try saveCapacities(budget)
+        }
+    }
+    /// Caller may mark stopped only after proving the subprocess has exited.
+    /// Recovery after a crash instead uses the existing kernel boot proof.
+    func markBatchQuiescent(_ id:UUID)throws {
+        try transaction {
+            var rows=try batch(id)
+            guard !rows.isEmpty else{throw LiteError.blocked("Lotto non presente")}
+            for index in rows.indices {rows[index].quiescent=true}
+            try storeBatch(id,rows)
+        }
+    }
+    /// Caller must verify the live object/absence and source identity first.
+    /// A nil entry means verified absence; no capacity credit is issued.
+    func completeBatchMember(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,currentBoot:String?)throws {
+        try transaction {
+            var rows=try batch(id)
+            guard let index=rows.firstIndex(where:{exact($0.path,path)}),
+                  let saved=try read(id),saved.dirty,
+                  try pending(id)==rows.first,
+                  rows.allSatisfy({$0.safeToInspect(currentBoot:currentBoot)}),
+                  saved.entries[path]==nil else{throw LiteError.blocked("Esito lotto non riconciliabile")}
+            let intent=rows[index]
+            if let entry {
+                guard let source=intent.source,entry.target.kind == .file,
+                      entry.sourceProof==source,source.metadataMatches(entry.target) else {
+                    throw MountedCopyError.destinationChanging
+                }
+                if let event {
+                    guard event.kind == .new,exact(event.path,path),event.bytes==entry.target.size else{throw LiteError.blocked("Evento lotto incoerente")}
+                }
+                try put(id,path,entry)
+            } else if event != nil {
+                throw LiteError.blocked("Nessuna conferma per file assente")
+            }
+            if let event {try appendEvent(event)}
+            rows.remove(at:index)
+            try storeBatch(id,rows)
+        }
+    }
     func beginMutation(_ intent:MutationIntent,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
+            try requireNoBatch(intent.pair)
             guard try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in verifica")}
             try dirty(intent.pair,true)
             try storePending(intent)
@@ -253,6 +368,7 @@ final class SnapshotDatabase {
     }
     func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
+            try requireNoBatch(id)
             if let intent=try pending(id),intent.path != path {throw LiteError.blocked("Percorso di completamento diverso dall'operazione registrata")}
             if let entry { try put(id,path,entry) }
             else { try remove(id,path) }
