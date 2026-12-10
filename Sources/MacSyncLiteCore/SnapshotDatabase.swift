@@ -9,6 +9,7 @@ struct SavedPair {
 }
 final class SnapshotDatabase {
     private var db:OpaquePointer?
+    private var batchSchemaAvailable=false
     private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
     init(_ url:URL,readOnly:Bool=false) throws {
         var handle:OpaquePointer?
@@ -19,7 +20,15 @@ final class SnapshotDatabase {
         }
         db=handle
         do {
-            if readOnly {try exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON;");return}
+            if readOnly {
+                try exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON;")
+                batchSchemaAvailable=try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_batch'"){s in
+                    let rc=sqlite3_step(s)
+                    guard rc==SQLITE_ROW || rc==SQLITE_DONE else{throw failure()}
+                    return rc==SQLITE_ROW
+                }
+                return
+            }
             try exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             try exec("""
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
@@ -32,6 +41,7 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS lite_event_cycle_kind ON lite_event(cycle,kind,id);
                 """)
+            batchSchemaAvailable=true
         } catch { sqlite3_close(handle);db=nil;throw error }
     }
     deinit { if let db { sqlite3_close(db) } }
@@ -281,7 +291,8 @@ final class SnapshotDatabase {
     /// The legacy pending row is a fail-closed guard for older binaries;
     /// the current reader exposes the first member and dirty remains true.
     func batch(_ id:UUID)throws->[MutationIntent] {
-        try statement("SELECT payload FROM lite_batch WHERE pair=?"){s in
+        guard batchSchemaAvailable else{return []}
+        return try statement("SELECT payload FROM lite_batch WHERE pair=?"){s in
             try bind(id.uuidString,1,s)
             let rc=sqlite3_step(s)
             if rc==SQLITE_DONE{return []}
@@ -292,7 +303,8 @@ final class SnapshotDatabase {
         }
     }
     func hasActiveBatch()throws->Bool {
-        try statement("SELECT 1 FROM lite_batch LIMIT 1"){s in
+        guard batchSchemaAvailable else{return false}
+        return try statement("SELECT 1 FROM lite_batch LIMIT 1"){s in
             let rc=sqlite3_step(s)
             guard rc==SQLITE_ROW || rc==SQLITE_DONE else{throw failure()}
             return rc==SQLITE_ROW
