@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import SQLite3
 @testable import MacSyncLiteCore
 
 /// Short supplementary regressions based on the original MacSync transfer tests.
@@ -774,6 +775,22 @@ final class TransferSupplementTests:XCTestCase {
                 try db.beginNewFileBatch(intents)
                 XCTAssertEqual(try db.batch(l.pair.id),intents)
                 XCTAssertEqual(try db.pending(l.pair.id),intents[0])
+                // Read the legacy payload exactly as v0.1.3/v0.1.4 did.
+                // A manual downgrade must fail closed while a batch exists.
+                var rawDB:OpaquePointer?
+                XCTAssertEqual(sqlite3_open_v2(url.path,&rawDB,SQLITE_OPEN_READONLY,nil),SQLITE_OK)
+                let legacyDB=try XCTUnwrap(rawDB)
+                defer {sqlite3_close(legacyDB)}
+                var rawStatement:OpaquePointer?
+                XCTAssertEqual(sqlite3_prepare_v2(legacyDB,"SELECT payload FROM lite_pending",-1,&rawStatement,nil),SQLITE_OK)
+                let statement=try XCTUnwrap(rawStatement)
+                defer {sqlite3_finalize(statement)}
+                XCTAssertEqual(sqlite3_step(statement),SQLITE_ROW)
+                let rawBytes=try XCTUnwrap(sqlite3_column_blob(statement,0))
+                let legacyPayload=Data(bytes:rawBytes,count:Int(sqlite3_column_bytes(statement,0)))
+                XCTAssertThrowsError(try JSONDecoder().decode(MutationIntent.self,from:legacyPayload))
+                XCTAssertEqual(String(data:legacyPayload,encoding:.utf8),"MACSYNC-LITE-BATCH-V1:"+l.pair.id.uuidString)
+
                 XCTAssertEqual(try db.capacities(),expectedBudget)
                 XCTAssertTrue(try XCTUnwrap(db.read(l.pair.id)).dirty)
                 XCTAssertThrowsError(try db.beginNewFileBatch(intents))
@@ -892,6 +909,42 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertEqual(try db.capacities(),reserved)
             XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),payload)
             print("LITE_V015_BATCH_RECOVERY bytes_verified=true conflict_preserved=true absent_replanned=true restart=true no_filesystem_mutation=true")
+        }
+    }
+
+    func testBatchPreflightRejectsChangedSourceAndDestinationConflict() throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg"]
+            for name in names {try write(Data([1,2,3]),name,under:l.source)}
+            try fm.createDirectory(at:l.target.appendingPathComponent("Album"),withIntermediateDirectories:true)
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let snapshot=try XCTUnwrap(db.read(l.pair.id)).entries
+            let pair=try BoundPair(l.pair)
+            let ancestor=try FileStamp(rawStat(l.source.appendingPathComponent("Album")))
+            let boot=UUID().uuidString
+            let records=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:["Album":ancestor],bootSession:boot)
+            }
+            let manifest=try BatchPreflight.validate(records,pair:pair,snapshot:snapshot,check:{try pair.verify()})
+            XCTAssertEqual(manifest.items.map(\.path),names)
+            let conflict=l.target.appendingPathComponent(names[1])
+            try write(Data([8]),names[1],under:l.target)
+            XCTAssertThrowsError(try BatchPreflight.validate(records,pair:pair,snapshot:snapshot,check:{try pair.verify()}))
+            XCTAssertEqual(try Data(contentsOf:conflict),Data([8]))
+            try fm.removeItem(at:conflict)
+            try write(Data([9,8,7,6]),names[0],under:l.source)
+            XCTAssertThrowsError(try BatchPreflight.validate(records,pair:pair,snapshot:snapshot,check:{try pair.verify()}))
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[0]).path))
+            print("LITE_V015_BATCH_PREFLIGHT exact=true changed_source_rejected=true conflict_preserved=true read_only=true")
         }
     }
 
