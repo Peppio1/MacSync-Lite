@@ -37,7 +37,7 @@ enum LiteMountRecovery {
         var result=Result(),attempted=Set<String>()
         for pair in pairs {
             result.sources[pair.id]=FolderHealth.inspect(path:pair.source)
-            guard !pair.destination.isEmpty else{result.targets[pair.id] = .checking;continue}
+            guard pair.hasDestination else{continue}
             do {
                 guard let binding=try expectedBinding(pair,expected,directory) else {
                     result.targets[pair.id] = .unverified;continue
@@ -47,7 +47,7 @@ enum LiteMountRecovery {
                    attempted.insert(source).inserted,!VolumeFingerprint.mountedVolumes().contains(volume){mount(volume)}
                 // The original MacSync accepted a unique, identity-proven
                 // alternate mount point. Do not select one by share name alone.
-                if remount,volume.fileSystem=="smbfs",let source=volume.mountSource,
+                if pair.isComplete,remount,volume.fileSystem=="smbfs",let source=volume.mountSource,
                    !VolumeFingerprint.mountedVolumes().contains(volume),
                    let saved=try LiteFileHistory.expectedDestination(stateDirectory:directory,pair:pair),saved==binding {
                     let matches=VolumeFingerprint.mountedVolumes().filter{$0.fileSystem=="smbfs" && $0.mountSource==source}
@@ -73,7 +73,7 @@ enum LiteMountRecovery {
         return result
     }
     static func requireExpectedDestinations(pairs:[MirrorPair],expected:[String:DirectoryBinding],directory:URL)throws {
-        for pair in pairs {
+        for pair in pairs where pair.hasDestination {
             if let binding=try expectedBinding(pair,expected,directory){
                 guard try DirectoryBinding.read(URL(fileURLWithPath:pair.destination))==binding else{
                     throw LiteError.blocked("Destinazione diversa da quella configurata o non montata.")

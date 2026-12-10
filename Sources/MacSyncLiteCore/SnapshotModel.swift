@@ -5,6 +5,9 @@ public struct MirrorPair: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public var source: String
     public var destination: String
+    public var hasSource:Bool {!source.isEmpty}
+    public var hasDestination:Bool {!destination.isEmpty}
+    public var isComplete:Bool {hasSource && hasDestination}
     public init(id:UUID = UUID(), source:String, destination:String) {
         self.id=id
         self.source=source
@@ -31,6 +34,7 @@ public struct MirrorResult: Sendable, Equatable {
     public var renamed=0
     public var skippedUnstable=0
     public var recoveredOperations=0
+    public var deferredDeletions=0
     public init() {}
 }
 /// Metadata totals exclude the configured roots and technical files.

@@ -23,14 +23,17 @@ public struct DestinationCapacity:Codable,Equatable,Sendable {
         return "local:"+volume.fileSystem+":"+volume.mountPath
     }
     static func measure(_ pair:BoundPair)throws->Self? {
+        try measure(root:pair.target,volume:pair.binding.target.volume)
+    }
+    static func measure(root:URL,volume:VolumeFingerprint)throws->Self? {
         var fs=statfs()
-        guard pair.target.path.withCString({statfs($0,&fs)})==0 else{return nil}
+        guard root.path.withCString({statfs($0,&fs)})==0 else{return nil}
         guard fs.f_blocks>0,fs.f_bsize>0 else{return nil}
         let (total,overflow)=UInt64(fs.f_blocks).multipliedReportingOverflow(by:UInt64(fs.f_bsize))
         let (available,freeOverflow)=UInt64(fs.f_bavail).multipliedReportingOverflow(by:UInt64(fs.f_bsize))
         guard !overflow,!freeOverflow,total<=UInt64(Int64.max),available<=total else{return nil}
-        return Self(key:key(for:pair.binding.target.volume),network:pair.binding.target.volume.isNetworkVolume,
-                    volume:pair.binding.target.volume.mountPath,totalBytes:Int64(total),measuredFreeBytes:Int64(available),
+        return Self(key:key(for:volume),network:volume.isNetworkVolume,
+                    volume:volume.mountPath,totalBytes:Int64(total),measuredFreeBytes:Int64(available),
                     estimatedFreeBytes:Int64(available),measuredAt:Date())
     }
     static let overhead:Int64=64*1024

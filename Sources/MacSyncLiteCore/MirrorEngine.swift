@@ -37,10 +37,11 @@ public final class MirrorEngine {
         try pair.verify()
     }
     private func pairs(_ configuration:[MirrorPair]) throws -> [(MirrorPair,BoundPair)] {
-        guard !configuration.isEmpty,Set(configuration.map(\.id)).count==configuration.count else {
-            throw LiteError.blocked("Configurare almeno una coppia distinta")
+        let complete=configuration.filter(\.isComplete)
+        guard !complete.isEmpty,Set(configuration.map(\.id)).count==configuration.count else {
+            throw LiteError.blocked("Configurare almeno una coppia completa distinta")
         }
-        let result=try configuration.map{($0,try BoundPair($0))}
+        let result=try complete.map{($0,try BoundPair($0))}
         var seen:[(URL,DirectoryBinding)]=[]
         for (config,pair) in result {
             if let expected=expectedDestinations[config.destination],expected != pair.binding.target {throw MountedCopyError.volumeChanged}
@@ -118,51 +119,103 @@ public final class MirrorEngine {
             }
         }
     }
-    /// One capacity measurement per distinct mounted destination. Called
-    /// only after successful destination inventories, never during sync.
-    private func refreshCapacities(_ pairs:[(MirrorPair,BoundPair)],_ cancelled:()->Bool)throws->[DestinationCapacity] {
-        var rows:[DestinationCapacity]=[],seen=Set<String>()
-        for (_,pair) in pairs {
-            let key=DestinationCapacity.key(for:pair.binding.target.volume)
-            guard seen.insert(key).inserted else{continue}
-            try check(pair,cancelled)
-            if let observation=try DestinationCapacity.measure(pair){rows.append(observation)}
-            try check(pair,cancelled)
-        }
-        try db.saveCapacities(rows)
-        return rows
-    }
-    /// Full archive verification; no filesystem writes except the local DB.
-    /// On any incomplete scan the previous snapshot stays intact.
+    /// Full scheduled audit includes any independently configured side.
     public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
         try requireQuiescent()
-        var result=MirrorResult()
-        var sourceTotals=ArchiveTotals(),destinationTotals=ArchiveTotals()
-        let bound=try pairs(configuration)
+        return try inventoryDestinations(configuration,full:true,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+    }
+    /// Read a single configured side without requiring the opposite side.
+    private func scanStandalone(_ config:MirrorPair,side:ScanSide,cancelled:()->Bool,onScan:(ScanSide)->Void,onProgress:(LiteProgress)->Void)throws->([String:FileStamp],DirectoryBinding) {
+        let path=side == .source ? config.source:config.destination
+        guard path.hasPrefix("/") else{throw MountedCopyError.invalidMapping}
+        let root=canonical(path),binding=try DirectoryBinding.read(root)
+        let device=try rawStat(root).st_dev
+        guard root.path != "/",!overlaps(root.path,state.path) else{throw MountedCopyError.invalidMapping}
+        if side == .source {
+            guard !binding.volume.isNetworkVolume else{throw MountedCopyError.invalidMapping}
+        } else {
+            guard !binding.volume.isNetworkVolume || (binding.volume.fileSystem=="smbfs" && binding.volume.isStrongIdentity) else{throw MountedCopyError.invalidMapping}
+            if let expected=expectedDestinations[config.destination],expected != binding{throw MountedCopyError.volumeChanged}
+            if config.destination.hasPrefix("/Volumes/"),!binding.volume.isNetworkVolume,binding.volume.mountPath=="/" {throw MountedCopyError.volumeChanged}
+        }
+        func verify()throws {
+            if cancelled(){throw SeedVerificationError.cancelled}
+            try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
+            guard try DirectoryBinding.read(root)==binding,try rawStat(root).st_dev==device else{throw MountedCopyError.volumeChanged}
+        }
+        try verify();onScan(side)
+        let started=ProcessInfo.processInfo.systemUptime
+        let rows=try LiteScanner.scan(root,device:device,cancelled:cancelled){count,relative in
+            onProgress(LiteProgress(phase:side == .source ? "Scansione sorgente":"Scansione destinazione",path:root.lastPathComponent+"/"+relative,completed:count,seconds:ProcessInfo.processInfo.systemUptime-started,scanning:true))
+        }
+        try verify()
+        return (rows,binding)
+    }
+    /// Inventory existing literal destination names too. They may be
+    /// incompatible with Windows creation rules; retaining them is essential
+    /// for a safe mirror. Only the mutation planner grants deletion eligibility.
+    private func inventoryDestinations(_ configuration:[MirrorPair],full:Bool,cancelled:()->Bool,onScan:(ScanSide)->Void,onProgress:(LiteProgress)->Void)throws->MirrorResult {
+        let complete=configuration.filter(\.isComplete)
+        let targets=configuration.filter(\.hasDestination)
+        let sources=configuration.filter(\.hasSource)
+        guard Set(configuration.map(\.id)).count==configuration.count,
+              !targets.isEmpty || (full && !sources.isEmpty) else{throw LiteError.blocked("Nessuna cartella da scansionare")}
+        // Validate overlap by selected side. Never count the same archive twice.
+        let selected=targets.map{canonical($0.destination).path}+(full ? sources.map{canonical($0.source).path}:[])
+        for i in selected.indices {for j in selected.indices where j<i {
+            guard !overlaps(selected[i],selected[j]) else{throw MountedCopyError.invalidMapping}
+        }}
+        let bound=complete.isEmpty ? []:try pairs(complete)
+        let needsBaseline=try bound.contains{try read($0.0,$0.1)==nil}
+        let allSource=full || needsBaseline
+        var result=MirrorResult(),sourceTotals=ArchiveTotals(),destinationTotals=ArchiveTotals()
+        var measurements:[(URL,DirectoryBinding)]=[]
         for (config,pair) in bound {
             let previous=try read(config,pair)
-            let source=try scan(pair,.source,cancelled,onScan,onProgress)
+            let source=allSource ? try scan(pair,.source,cancelled,onScan,onProgress):[:]
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
-            sourceTotals.add(source);destinationTotals.add(target)
-            try validPaths(target)
+            if allSource{sourceTotals.add(source)}
+            destinationTotals.add(target)
             var rows:[String:SnapshotEntry]=[:]
             for (path,actual) in target {
                 var proof:FileStamp?
-                if let observed=source[path], observed.kind == .file, observed.metadataMatches(actual) {
-                    if let old=previous?.entries[path] {
-                        if old.target==actual && old.sourceProof==observed { proof=observed }
-                    } else if previous==nil { proof=observed }
-                }
+                if let old=previous?.entries[path],old.target==actual {proof=old.sourceProof}
+                else if previous==nil,let observed=source[path],observed.kind == .file,observed.metadataMatches(actual){proof=observed}
                 rows[path]=SnapshotEntry(target:actual,sourceProof:proof)
             }
             try check(pair,cancelled)
             try db.replace(config.id,binding:pair.binding,entries:rows)
-            result.sourceEntries+=source.count;result.destinationEntries+=target.count
-            try db.log(config.id,"verifica","sorgente=\(source.count) destinazione=\(target.count)")
+            try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
+            measurements.append((pair.target,pair.binding.target))
         }
-        result.sourceTotals=sourceTotals;result.destinationTotals=destinationTotals
-        result.destinationCapacity=try refreshCapacities(bound,cancelled)
+        for config in targets where !config.hasSource {
+            let (rows,binding)=try scanStandalone(config,side:.destination,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+            destinationTotals.add(rows)
+            measurements.append((canonical(config.destination),binding))
+        }
+        if allSource {
+            for config in sources where !config.hasDestination {
+                let (rows,_)=try scanStandalone(config,side:.source,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+                sourceTotals.add(rows)
+            }
+            result.sourceEntries=sourceTotals.files+sourceTotals.folders;result.sourceTotals=sourceTotals
+        }
+        if !targets.isEmpty {
+            var rows:[DestinationCapacity]=[],seen=Set<String>()
+            for (root,binding) in measurements {
+                let key=DestinationCapacity.key(for:binding.volume)
+                guard seen.insert(key).inserted else{continue}
+                if cancelled(){throw SeedVerificationError.cancelled}
+                try lock.verifyHeld(at:state.appendingPathComponent("lite.lock"))
+                guard try DirectoryBinding.read(root)==binding else{throw MountedCopyError.volumeChanged}
+                if let value=try DestinationCapacity.measure(root:root,volume:binding.volume){rows.append(value)}
+                guard try DirectoryBinding.read(root)==binding else{throw MountedCopyError.volumeChanged}
+            }
+            try db.saveCapacities(rows)
+            result.destinationCapacity=rows
+            result.destinationEntries=destinationTotals.files+destinationTotals.folders;result.destinationTotals=destinationTotals
+        }
         return result
     }
 
@@ -170,9 +223,10 @@ public final class MirrorEngine {
     /// No snapshot row is modified, and failed scans never publish partial totals.
     public func scanSources(_ configuration:[MirrorPair],cancelled:()->Bool={false},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        guard !configuration.isEmpty,Set(configuration.map(\.id)).count==configuration.count else{throw LiteError.blocked("Configurare almeno una sorgente")}
+        let configured=configuration.filter(\.hasSource)
+        guard !configured.isEmpty,Set(configuration.map(\.id)).count==configuration.count else{throw LiteError.blocked("Configurare almeno una sorgente")}
         var roots:[URL]=[],totals=ArchiveTotals()
-        for config in configuration {
+        for config in configured {
             guard config.source.hasPrefix("/") else{throw LiteError.blocked("Sorgente non configurata")}
             let root=canonical(config.source)
             let identity=try DirectoryBinding.read(root)
@@ -193,39 +247,12 @@ public final class MirrorEngine {
         return result
     }
 
-    /// Refresh the destination snapshot, retaining only confirmed prior source proofs.
-    /// First setup needs source metadata as well, to avoid recopying unchanged files.
+    /// Destination-only inventories ignore empty rows. Incomplete pairs
+    /// contribute totals and capacity but never create a mirror baseline.
     public func scanDestinations(_ configuration:[MirrorPair],cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
-        // The existing full verifier is the conservative baseline path.
-        // Subsequent destination-only refreshes do not recursively scan the source.
-        let needsBaseline:Bool
-        do {
-            try acquire();defer{operation.unlock()}
-            needsBaseline=try pairs(configuration).contains{try read($0.0,$0.1)==nil}
-        }
-        if needsBaseline{return try verifyArchive(configuration,cancelled:cancelled,onScan:onScan,onProgress:onProgress)}
         try acquire();defer{operation.unlock()}
         try requireQuiescent()
-        var totals=ArchiveTotals()
-        var result=MirrorResult()
-        let bound=try pairs(configuration)
-        for (config,pair) in bound {
-            guard let saved=try read(config,pair) else{throw LiteError.blocked("Snapshot mancante: ripetere la scansione")}
-            let target=try scan(pair,.destination,cancelled,onScan,onProgress)
-            try validPaths(target)
-            var rows:[String:SnapshotEntry]=[:]
-            for (path,actual) in target {
-                let previous=saved.entries[path]
-                rows[path]=SnapshotEntry(target:actual,sourceProof:previous?.target==actual ? previous?.sourceProof:nil)
-            }
-            try check(pair,cancelled)
-            try db.replace(config.id,binding:pair.binding,entries:rows)
-            totals.add(target)
-            try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
-        }
-        result.destinationEntries=totals.files+totals.folders;result.destinationTotals=totals
-        result.destinationCapacity=try refreshCapacities(bound,cancelled)
-        return result
+        return try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
     }
 
     /// Build a complete local rename plan first. No suffix invention, no

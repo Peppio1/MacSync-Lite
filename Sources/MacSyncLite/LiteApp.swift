@@ -5,8 +5,10 @@ import UniformTypeIdentifiers
 
 private struct Settings: Codable, Equatable {
     var pairs:[MirrorPair]=[]
-    var mirror=false
-    var rectify=false
+    var mirror=true
+    var rectify=true
+    // v0.1.1 disabled both by default and reset mirror on configuration changes.
+    var operationalDefaultsApplied:Bool?=true
     var auditEnabled=false
     var syncEnabled=false
     var audit=SyncSchedule(frequency:.weekly,interval:1,hour:9,minute:0,weekday:2)
@@ -81,6 +83,9 @@ private final class Cancellation: @unchecked Sendable {
             let file=state.appendingPathComponent("settings.json")
             if FileManager.default.fileExists(atPath:file.path) {
                 settings=try JSONDecoder().decode(Settings.self,from:Data(contentsOf:file))
+                if settings.operationalDefaultsApplied != true {
+                    settings.mirror=true;settings.rectify=true;settings.operationalDefaultsApplied=true
+                }
             }
             ready=true
             if let data=try? Data(contentsOf:state.appendingPathComponent("archive-summary.json")),
@@ -175,7 +180,7 @@ private final class Cancellation: @unchecked Sendable {
     }
     func addPair(){
         guard ready,!busy,!updateMode else{return}
-        settings.mirror=false;settings.syncEnabled=false;settings.auditEnabled=false
+        settings.syncEnabled=false;settings.auditEnabled=false
         settings.pairs.append(MirrorPair(source:"",destination:""))
     }
     func choose(_ id:UUID,source:Bool) {
@@ -210,11 +215,10 @@ private final class Cancellation: @unchecked Sendable {
         }
         // Changing a root creates a new mapping, never silently reuses its snapshot.
         let old=settings.pairs[i]
-        settings.mirror=false;settings.syncEnabled=false;settings.auditEnabled=false
+        settings.syncEnabled=false;settings.auditEnabled=false
         settings.pairs[i]=MirrorPair(source:source ? url.resolvingSymlinksInPath().path:old.source,
                                      destination:source ? old.destination:url.resolvingSymlinksInPath().path)
-        // New roots require explicit review before any unattended destructive action.
-        settings.mirror=false
+        // A new mapping gets a new ID and requires its own verified snapshot.
         settings.syncEnabled=false
         settings.auditEnabled=false
         status="Configurazione modificata. Eseguire una nuova scansione destinazione."
@@ -222,14 +226,14 @@ private final class Cancellation: @unchecked Sendable {
     func clearFolder(_ id:UUID,source:Bool){
         guard ready,!busy,!updateMode,let i=settings.pairs.firstIndex(where:{$0.id==id}) else{return}
         let old=settings.pairs[i]
-        settings.mirror=false;settings.syncEnabled=false;settings.auditEnabled=false
+        settings.syncEnabled=false;settings.auditEnabled=false
         settings.pairs[i]=MirrorPair(source:source ? "":old.source,destination:source ? old.destination:"")
         status="Percorso rimosso dalla configurazione. Nessun file eliminato."
     }
     func removePair(_ id:UUID){
         guard ready,!busy,!updateMode else{return}
         settings.pairs.removeAll{$0.id==id}
-        settings.mirror=false;settings.syncEnabled=false;settings.auditEnabled=false
+        settings.syncEnabled=false;settings.auditEnabled=false
     }
     func togglePause(){paused.toggle()}
     var supportDirectory:URL {state}
@@ -261,7 +265,7 @@ private final class Cancellation: @unchecked Sendable {
                 if !outcome.alternate.isEmpty,self.settings.reconnectSMB==true {
                     self.recoverAlternateMount(outcome);return
                 }
-                for pair in cfg.pairs {
+                for pair in cfg.pairs where pair.hasDestination {
                     if let health=outcome.targets[pair.id],prior[pair.id] != health,
                        prior[pair.id] != nil || health != .ready {
                         let stamp=Date()
@@ -273,10 +277,9 @@ private final class Cancellation: @unchecked Sendable {
     }
     private func recoverAlternateMount(_ outcome:LiteMountRecovery.Result){
         guard ready,!busy,!updateMode,!rebindInFlight else{return}
-        let previous=settings.pairs
+        let previous=settings.pairs.filter(\.isComplete)
         let proposed=previous.map{outcome.alternate[$0.id] ?? $0}
-        settings.mirror=false
-        guard ready else{return} // Do not change bindings if revocation failed to persist.
+        guard !previous.isEmpty else{return}
         busy=true;rebindInFlight=true;connecting=true
         status="Verifica identità della condivisione rimontata…"
         let directory=state
@@ -291,12 +294,12 @@ private final class Cancellation: @unchecked Sendable {
                 switch result{
                 case .success:
                     var config=self.settings
-                    config.pairs=proposed
+                    config.pairs=config.pairs.map{pair in proposed.first{$0.id==pair.id} ?? pair}
                     var expected=config.expectedDestinations ?? [:]
                     for (path,binding) in outcome.alternateBindings{expected[path]=binding}
-                    config.expectedDestinations=expected;config.mirror=false
+                    config.expectedDestinations=expected
                     self.settings=config
-                    self.status="Condivisione verificata e ricollegata. Riattivare manualmente le cancellazioni speculari."
+                    self.status="Condivisione verificata e ricollegata. Impostazioni di mirroring conservate."
                     self.storeRecord(LiteCycleRecord(kind:"Connessione",started:stamp,finished:stamp,level:"Completato",message:self.status,counts:nil))
                 case .failure(let error):
                     self.status="Rimontaggio non confermato. Nessuna scrittura autorizzata: "+error.localizedDescription
@@ -307,18 +310,23 @@ private final class Cancellation: @unchecked Sendable {
             }
         }
     }
-    private var configuredReady:Bool {
-        !settings.pairs.isEmpty && settings.pairs.allSatisfy{sourceHealth[$0.id] == .ready && destinationHealth[$0.id] == .ready}
+    private func configuredReady(audit:Bool)->Bool {
+        let rows=settings.pairs.filter{audit ? ($0.hasSource || $0.hasDestination):$0.isComplete}
+        return !rows.isEmpty && rows.allSatisfy{
+            (!$0.hasSource || sourceHealth[$0.id] == .ready) && (!$0.hasDestination || destinationHealth[$0.id] == .ready)
+        }
     }
     private func tick(){
         refreshHealth()
-        guard ready,!busy,!paused,!updateMode,!probeInFlight,configuredReady else{return}
+        guard ready,!busy,!paused,!updateMode,!probeInFlight else{return}
         let now=Date(),calendar=Calendar.current
         if let due=nextAudit,due<=now {
+            guard configuredReady(audit:true) else{return}
             nextAudit=plan.nextAudit(after:now,last:now)
             start(audit:true);return
         }
         if let due=nextSync,due<=now {
+            guard configuredReady(audit:false) else{return}
             // Audit takes precedence on a shared day even if its configured time is later.
             if let audit=nextAudit,calendar.isDate(audit,inSameDayAs:due) {return}
             if auditFailedToday {nextSync=plan.nextSync(after:now);return}
@@ -329,8 +337,11 @@ private final class Cancellation: @unchecked Sendable {
     func start(audit:Bool,sourceOnly:Bool=false,destinationOnly:Bool=false){
         let scheduledAudit=audit && !sourceOnly && !destinationOnly
         if probeInFlight {status="Controllo connessioni in corso.";return}
-        guard ready,!busy,!updateMode,!probeInFlight,!settings.pairs.isEmpty,settings.pairs.allSatisfy({!$0.source.isEmpty && (sourceOnly || !$0.destination.isEmpty)}) else{
-            if !busy {status=sourceOnly ? "Configurare tutte le sorgenti.":"Configurare entrambe le cartelle di ogni coppia."};return
+        let selected=settings.pairs.filter{row in
+            sourceOnly ? row.hasSource:destinationOnly ? row.hasDestination:audit ? (row.hasSource || row.hasDestination):row.isComplete
+        }
+        guard ready,!busy,!updateMode,!probeInFlight,!selected.isEmpty else{
+            if !busy {status=sourceOnly ? "Configurare almeno una sorgente.":destinationOnly ? "Configurare almeno una destinazione.":audit ? "Configurare almeno una cartella.":"Configurare almeno una coppia completa."};return
         }
         let cfg=settings, directory=state, flag=Cancellation(),cycle=UUID()
         let retained=records.map(\.id)
@@ -341,7 +352,7 @@ private final class Cancellation: @unchecked Sendable {
         DispatchQueue.global(qos:.utility).async {
             let outcome:Result<MirrorResult,Error>
             do {
-                if !sourceOnly {try LiteMountRecovery.requireExpectedDestinations(pairs:cfg.pairs,expected:cfg.expectedDestinations ?? [:],directory:directory)}
+                if !sourceOnly {try LiteMountRecovery.requireExpectedDestinations(pairs:selected.filter(\.hasDestination),expected:cfg.expectedDestinations ?? [:],directory:directory)}
                 let engine=try MirrorEngine(stateDirectory:directory,expectedDestinations:cfg.expectedDestinations ?? [:])
                 let observe:(LiteProgress)->Void={event in
                     DispatchQueue.main.async {
@@ -350,10 +361,10 @@ private final class Cancellation: @unchecked Sendable {
                     }
                 }
                 let value:MirrorResult
-                if sourceOnly {value=try engine.scanSources(cfg.pairs,cancelled:flag.isCancelled,onProgress:observe)}
-                else if destinationOnly {value=try engine.scanDestinations(cfg.pairs,cancelled:flag.isCancelled,onProgress:observe)}
-                else if audit {value=try engine.verifyArchive(cfg.pairs,cancelled:flag.isCancelled,onProgress:observe)}
-                else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
+                if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
+                else if destinationOnly {value=try engine.scanDestinations(selected,cancelled:flag.isCancelled,onProgress:observe)}
+                else if audit {value=try engine.verifyArchive(selected,cancelled:flag.isCancelled,onProgress:observe)}
+                else {value=try engine.synchronize(selected,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
             DispatchQueue.main.async {
@@ -802,10 +813,10 @@ private struct LiteFolderZone:View {
             .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(tint.opacity(0.23),lineWidth:1))
     }
     private func confirmScan(source:Bool){
-        confirmation=LiteConfirmation(title:source ? "Scansione sorgente":"Scansione destinazione",message:source ? "Scansionare tutte le cartelle sorgenti e aggiornare i dati cumulativi? Nessun file verrà modificato. La destinazione non sarà scansionata.":"Scansionare tutte le destinazioni e aggiornare lo snapshot e i dati cumulativi? Nessun file verrà copiato o eliminato. La prima scansione richiede anche i metadati delle sorgenti.",icon:"magnifyingglass",button:"Avvia scansione",destructive:false,action:{model.start(audit:true,sourceOnly:source,destinationOnly:!source)})
+        confirmation=LiteConfirmation(title:source ? "Scansione sorgente":"Scansione destinazione",message:source ? "Scansionare le cartelle sorgenti configurate e aggiornare i dati cumulativi? Nessun file verrà modificato. La destinazione non sarà scansionata.":"Scansionare le destinazioni configurate e aggiornare lo snapshot delle coppie complete e i dati cumulativi? Nessun file verrà copiato o eliminato. La prima scansione richiede anche i metadati delle sorgenti.",icon:"magnifyingglass",button:"Avvia scansione",destructive:false,action:{model.start(audit:true,sourceOnly:source,destinationOnly:!source)})
     }
     private func confirmClear(_ pair:MirrorPair,source:Bool){
-        confirmation=LiteConfirmation(title:"Rimuovere il percorso?",message:"Verrà rimossa soltanto la configurazione della "+(source ? "sorgente":"destinazione")+". Nessun file o cartella sarà eliminato. Le pianificazioni e il mirroring saranno disabilitati finché non riconfiguri e scansioni l’archivio.",icon:"trash",button:"Rimuovi percorso",destructive:true,action:{model.clearFolder(pair.id,source:source)})
+        confirmation=LiteConfirmation(title:"Rimuovere il percorso?",message:"Verrà rimossa soltanto la configurazione della "+(source ? "sorgente":"destinazione")+". Nessun file o cartella sarà eliminato. Le pianificazioni saranno disabilitate; il mirroring resta impostato ma una nuova coppia richiede la scansione iniziale.",icon:"trash",button:"Rimuovi percorso",destructive:true,action:{model.clearFolder(pair.id,source:source)})
     }
     private func metric(_ label:String,_ count:Int?,_ symbol:String,_ tint:Color)->some View {
         Button{if let cycle=model.lastCycle,let kind=LiteFileEvent.Kind.allCases.first(where:{$0.title==label}){selectedMetric=LiteDetailRequest(cycle:cycle,kind:kind)}}label:{
