@@ -893,7 +893,12 @@ private struct LiteFolderZone:View {
             LitePanel("Avvio e background",icon:"power"){
                 Toggle("Avvia al login macOS",isOn:Binding(get:{login.enabled},set:{login.setEnabled($0)})).disabled(!login.isAvailable || locked)
                 Text(login.statusMessage).font(.caption).foregroundStyle(.secondary)
-                Button("Apri Elementi login in Impostazioni di Sistema"){login.openSystemSettings()}
+                HStack {
+                    Button("Apri Elementi login"){login.openSystemSettings()}
+                    Button("Verifica registrazione"){login.refresh()}
+                    Button("Ripara registrazione…"){confirmation=LiteConfirmation(title:"Riparare l’avvio al login?",message:"Registra nuovamente questa copia di MacSync-Lite in macOS. Se è richiesta l’autorizzazione, confermala in Elementi login.",icon:"power",button:"Ripara",destructive:false,action:{login.repairRegistration()})}.disabled(!login.isAvailable || locked)
+                }
+                Text("L’avvio automatico avviene al login dell’utente, non prima dell’accesso. Installa l’app in Applicazioni, non avviarla dal DMG.").font(.caption).foregroundStyle(.secondary)
                 Divider()
                 Toggle("Avvia in background",isOn:Binding(get:{model.settings.backgroundAtLogin ?? false},set:{model.settings.backgroundAtLogin=$0})).disabled(locked)
                 Toggle("Ricollega automaticamente destinazioni SMB",isOn:Binding(get:{model.settings.reconnectSMB ?? false},set:{model.settings.reconnectSMB=$0;model.refreshHealth(force:true)})).disabled(locked)
@@ -1104,6 +1109,7 @@ private struct LiteDetailRequest:Identifiable {
     let model=Model()
     let updates=SoftwareUpdateController()
     let login=LaunchAtLoginController()
+    private var observers:[NSObjectProtocol]=[]
     var updatesConfigured:Bool {Bundle.main.object(forInfoDictionaryKey:"MacSyncLiteProductionTrust") as? Bool == true}
     init(){
         updates.onPrepareSignedUpdate={[weak self] release in
@@ -1112,6 +1118,16 @@ private struct LiteDetailRequest:Identifiable {
             if self.model.updateMode{self.updates.stop()}
         }
         if updatesConfigured {updates.start()}
+        // Runtime-owned observations stay active with the configuration
+        // window closed, including background login launches.
+        for notification in [NSWorkspace.didWakeNotification,NSWorkspace.didMountNotification,NSWorkspace.didUnmountNotification] {
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName:notification,object:nil,queue:.main){[weak self] _ in
+                Task { @MainActor in self?.model.refreshHealth(force:true);self?.login.refresh() }
+            })
+        }
+        observers.append(NotificationCenter.default.addObserver(forName:NSApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
+            Task { @MainActor in self?.login.refresh() }
+        })
     }
 }
 @MainActor private struct LiteStatusMenu:View {
@@ -1145,9 +1161,7 @@ private struct LiteDetailRequest:Identifiable {
         Window("MacSync-Lite",id:"configuration"){
             Dashboard(model:runtime.model,updates:runtime.updates,login:runtime.login,updatesConfigured:runtime.updatesConfigured)
                 .task{runtime.model.applyStartupWindowPreference()}
-                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didWakeNotification)){_ in runtime.model.refreshHealth(force:true)}
-                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didMountNotification)){_ in runtime.model.refreshHealth(force:true)}
-                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for:NSWorkspace.didUnmountNotification)){_ in runtime.model.refreshHealth(force:true)}
+                .onAppear{runtime.login.refresh()}
         }.defaultSize(width:1180,height:820)
         MenuBarExtra{
             LiteStatusMenu(model:runtime.model,updates:runtime.updates,updatesConfigured:runtime.updatesConfigured)

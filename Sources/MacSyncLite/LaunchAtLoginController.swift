@@ -12,12 +12,19 @@ final class LaunchAtLoginController: ObservableObject {
     @Published private(set) var isAvailable = true
     @Published private(set) var statusMessage = "Avvio al login non configurato"
 
+    private let previewOnly:Bool
+    private var installed:Bool {
+        let path=Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return path.hasPrefix("/Applications/") || path.hasPrefix(NSHomeDirectory()+"/Applications/")
+    }
     init(previewOnly: Bool = false) {
+        self.previewOnly=previewOnly
         if previewOnly { statusMessage = "Avvio al login disattivato — dati dimostrativi"; return }
         refresh()
     }
 
     func refresh() {
+        guard !previewOnly else{return}
         // SwiftPM executable (swift run) is not a packaged app and should
         // never be registered as a login item. Test inside MacSync-Lite.app.
         guard Bundle.main.bundleURL.pathExtension.lowercased() == "app",
@@ -33,7 +40,7 @@ final class LaunchAtLoginController: ObservableObject {
         case .enabled:
             enabled = true
             requiresApproval = false
-            statusMessage = "MacSync-Lite si avvierà al login macOS"
+            statusMessage = installed ? "Registrazione attiva in macOS. Avvio al login dell’utente." : "Registrazione attiva, ma app fuori da Applicazioni. Spostala in Applicazioni e verifica la registrazione."
         case .requiresApproval:
             enabled = false
             requiresApproval = true
@@ -41,7 +48,8 @@ final class LaunchAtLoginController: ObservableObject {
         case .notRegistered:
             enabled = false
             requiresApproval = false
-            statusMessage = "Avvio automatico al login disattivato"
+            isAvailable=installed
+            statusMessage = installed ? "Avvio automatico al login disattivato" : "Installa MacSync-Lite in Applicazioni prima di abilitare l’avvio al login."
         case .notFound:
             enabled = false
             requiresApproval = false
@@ -55,8 +63,9 @@ final class LaunchAtLoginController: ObservableObject {
     }
 
     func setEnabled(_ shouldEnable: Bool) {
+        guard !previewOnly else{return}
         refresh()
-        guard isAvailable else {
+        guard isAvailable, !shouldEnable || installed else {
             return
         }
         let service = SMAppService.mainApp
@@ -73,6 +82,30 @@ final class LaunchAtLoginController: ObservableObject {
             refresh()
             let detail = error as NSError
             statusMessage = "Modifica non riuscita: \(detail.domain) [\(detail.code)] — \(error.localizedDescription)"
+        }
+    }
+
+    /// Explicit repair only: never override a system/user denial silently.
+    func repairRegistration() {
+        guard !previewOnly else{return}
+        refresh()
+        guard installed else{
+            statusMessage="Sposta MacSync-Lite.app in Applicazioni e riaprila prima di riparare la registrazione."
+            return
+        }
+        let service=SMAppService.mainApp
+        if service.status == .requiresApproval {
+            openSystemSettings();return
+        }
+        do {
+            if service.status == .enabled {try service.unregister()}
+            if service.status != .enabled {try service.register()}
+            refresh()
+            if requiresApproval {openSystemSettings()}
+        } catch {
+            refresh()
+            let detail=error as NSError
+            statusMessage="Riparazione non riuscita: \(detail.domain) [\(detail.code)] — \(error.localizedDescription)"
         }
     }
 
