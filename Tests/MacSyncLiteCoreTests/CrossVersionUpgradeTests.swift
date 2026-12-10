@@ -101,6 +101,105 @@ final class CrossVersionUpgradeTests: XCTestCase {
         }
     }
 
+    // Exercise the outstanding-operation journal across actual released/candidate
+    // processes, including a verified update backup of the old configuration.
+    func testPendingJournalAndBackupAcrossUpgrade() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let stage = env["MACSYNC_UPGRADE_STAGE"],
+              let rootPath = env["MACSYNC_UPGRADE_FIXTURE"],
+              let helperPath = env["MACSYNC_LITE_TEST_RCLONE"] else {
+            throw XCTSkip("Cross-version upgrade fixture not requested")
+        }
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true).resolvingSymlinksInPath().appendingPathComponent("pending-lab", isDirectory: true)
+        let state = root.appendingPathComponent("state", isDirectory: true)
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let target = root.appendingPathComponent("target", isDirectory: true)
+        let dbURL = state.appendingPathComponent("snapshot.sqlite3")
+        let manifestURL = root.appendingPathComponent("manifest.json")
+        let settingsURL = state.appendingPathComponent("settings.json")
+        let helper = URL(fileURLWithPath: helperPath)
+        let pendingName = "Album pendente"
+        if stage == "seed" {
+            for folder in [state, source, target] {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+            let pair = MirrorPair(source: source.path, destination: target.path)
+            let sourceFolder = source.appendingPathComponent(pendingName)
+            try fm.createDirectory(at: sourceFolder, withIntermediateDirectories: false)
+            do {
+                let engine = try MirrorEngine(stateDirectory: state, transfer: .rclone(helper), minimumStableAge: 0)
+                _ = try engine.verifyArchive([pair])
+            }
+            let db = try SnapshotDatabase(dbURL)
+            let saved = try XCTUnwrap(db.read(pair.id))
+            let intent = MutationIntent(pair: pair.id, path: pendingName, kind: .directory, previous: nil,
+                source: try FileStamp(rawStat(sourceFolder)), sourceParents: [:], bootSession: nil)
+            try db.beginMutation(intent)
+            try fm.createDirectory(at: target.appendingPathComponent(pendingName), withIntermediateDirectories: false)
+            XCTAssertTrue(try XCTUnwrap(db.read(pair.id)).dirty)
+            XCTAssertEqual(try db.pending(pair.id), intent)
+            let settings: [String: Any] = [
+                "pairs": try JSONSerialization.jsonObject(with: JSONEncoder().encode([pair])),
+                "mirror": false, "rectify": false, "operationalDefaultsApplied": true,
+                "auditEnabled": true, "syncEnabled": true, "backgroundAtLogin": true,
+                "reconnectSMB": true,
+                "audit": try JSONSerialization.jsonObject(with: JSONEncoder().encode(SyncSchedule(frequency: .weekly, interval: 1, hour: 9, minute: 0, weekday: 2))),
+                "sync": try JSONSerialization.jsonObject(with: JSONEncoder().encode(SyncSchedule.standard)),
+                "calendarPlan": try JSONSerialization.jsonObject(with: JSONEncoder().encode(LiteCalendarPlan()))
+            ]
+            let settingsData = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
+            try settingsData.write(to: settingsURL)
+            let backup = try LiteUpdateBackup.create(in: state)
+            XCTAssertEqual(try Data(contentsOf: backup.appendingPathComponent("settings.json")), settingsData)
+            let copy = try SnapshotDatabase(backup.appendingPathComponent("snapshot.sqlite3"), readOnly: true)
+            XCTAssertEqual(try copy.pending(pair.id), intent)
+            XCTAssertTrue(try XCTUnwrap(copy.read(pair.id)).dirty)
+            try JSONEncoder().encode(Manifest(pair: pair, cycle: UUID(), verifiedAt: saved.verifiedAt)).write(to: manifestURL)
+            try Data(backup.lastPathComponent.utf8).write(to: root.appendingPathComponent("backup-id"))
+            print("LITE_UPGRADE_013_PENDING_SEED journal=true backup=true")
+        } else if stage == "verify" {
+            let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
+            let pair = manifest.pair
+            let backupID = try String(contentsOf: root.appendingPathComponent("backup-id"), encoding: .utf8)
+            let backup = state.appendingPathComponent("update-backups").appendingPathComponent(backupID)
+            let originalSettings = try Data(contentsOf: backup.appendingPathComponent("settings.json"))
+            XCTAssertEqual(try Data(contentsOf: settingsURL), originalSettings)
+            let db = try SnapshotDatabase(dbURL)
+            let pending = try XCTUnwrap(db.pending(pair.id))
+            XCTAssertEqual(pending.path, pendingName)
+            XCTAssertFalse(pending.quiescent)
+            XCTAssertTrue(try XCTUnwrap(db.read(pair.id)).dirty)
+            let copy = try SnapshotDatabase(backup.appendingPathComponent("snapshot.sqlite3"), readOnly: true)
+            XCTAssertEqual(try copy.pending(pair.id), pending)
+            let engine = try MirrorEngine(stateDirectory: state, transfer: .rclone(helper), minimumStableAge: 0)
+            // An unproven worker must block all mutations and archive scans.
+            XCTAssertThrowsError(try engine.synchronize([pair], mirrorEnabled: false))
+            XCTAssertThrowsError(try engine.verifyArchive([pair]))
+            XCTAssertEqual(try db.pending(pair.id), pending)
+            // Test harness now explicitly supplies proof of quiescence. It
+            // does not change the production crash/boot policy.
+            try db.markQuiescent(pair.id)
+            var scans: [MirrorEngine.ScanSide] = []
+            let recovered = try engine.synchronize([pair], mirrorEnabled: false, onScan: { scans.append($0) })
+            XCTAssertEqual(recovered.recoveredOperations, 1)
+            XCTAssertEqual(recovered.createdDirectories, 1)
+            XCTAssertEqual(recovered.errors, 0)
+            XCTAssertFalse(scans.isEmpty)
+            XCTAssertTrue(scans.allSatisfy { $0 == .source })
+            XCTAssertNil(try db.pending(pair.id))
+            let after = try XCTUnwrap(db.read(pair.id))
+            XCTAssertFalse(after.dirty)
+            XCTAssertEqual(after.verifiedAt, manifest.verifiedAt)
+            XCTAssertNotNil(after.entries[pendingName])
+            XCTAssertEqual(try Data(contentsOf: settingsURL), originalSettings)
+            XCTAssertEqual(try copy.pending(pair.id), pending)
+            print("LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true")
+        } else {
+            XCTFail("Unknown upgrade fixture stage")
+        }
+    }
+
     func testNonConsecutiveSignedUpdatePolicy() throws {
         for version in ["0.1.5", "0.1.6", "0.2.0", "1.0.0"] {
             let asset = try XCTUnwrap(SignedUpdatePolicy.assetURL(version: version))
