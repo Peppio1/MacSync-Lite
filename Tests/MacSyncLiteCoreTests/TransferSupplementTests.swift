@@ -829,6 +829,72 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testBatchRecoveryVerifiesContentAndPreservesConflict() throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg","Album/c.jpg"]
+            let payload=Data([1,2,3])
+            let divergent=Data([4,5,6])
+            for name in names {try write(payload,name,under:l.source)}
+            try fm.createDirectory(at:l.target.appendingPathComponent("Album"),withIntermediateDirectories:true)
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let pair=try BoundPair(l.pair)
+            let boot=UUID().uuidString
+            let ancestor=try FileStamp(rawStat(l.source.appendingPathComponent("Album")))
+            let intents=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:["Album":ancestor],bootSession:boot)
+            }
+            let cycle=UUID()
+            do {
+                let db=try SnapshotDatabase(url)
+                try db.beginNewFileBatch(intents)
+                // Construct a stopped-worker fixture: one complete copy,
+                // one conflicting same-size object, one absent object.
+                // This simulates the outcomes; it is not the transfer engine.
+                try fm.copyItem(at:l.source.appendingPathComponent(names[0]),to:l.target.appendingPathComponent(names[0]))
+                try write(divergent,names[1],under:l.target)
+                let date=try XCTUnwrap(try fm.attributesOfItem(atPath:l.source.appendingPathComponent(names[1]).path)[.modificationDate] as? Date)
+                try fm.setAttributes([.modificationDate:date],ofItemAtPath:l.target.appendingPathComponent(names[1]).path)
+                XCTAssertThrowsError(try BatchRecovery.reconcile(db:db,config:l.pair,pair:pair,currentBoot:boot,cycle:cycle,cancelled:{false},check:{try pair.verify()}))
+                XCTAssertEqual(try db.batch(l.pair.id),intents)
+                try db.markBatchQuiescent(l.pair.id)
+            }
+            // Fresh connection models a restart after the worker stopped.
+            let db=try SnapshotDatabase(url)
+            let reserved=try db.capacities()
+            let first=try BatchRecovery.reconcile(db:db,config:l.pair,pair:pair,currentBoot:boot,cycle:cycle,cancelled:{false},check:{try pair.verify()})
+            XCTAssertEqual(Set(first.confirmed.keys),[names[0]])
+            XCTAssertEqual(first.absent,[names[2]])
+            XCTAssertEqual(first.unresolved,[names[1]])
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[1])),divergent)
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[2]).path))
+            XCTAssertEqual(try db.batch(l.pair.id).map(\.path),[names[1]])
+            XCTAssertTrue(try XCTUnwrap(db.isDirty(l.pair.id)))
+            XCTAssertNil(try db.entry(l.pair.id,path:names[1]))
+            XCTAssertNil(try db.entry(l.pair.id,path:names[2]))
+            XCTAssertEqual(try db.capacities(),reserved)
+            XCTAssertEqual(try db.events(cycle:cycle,kind:.new,query:"",offset:0,limit:10).map(\.path),[names[0]])
+            // User/fixture removes the conflicting file externally. Recovery
+            // itself must never delete, overwrite or recopy it.
+            try fm.removeItem(at:l.target.appendingPathComponent(names[1]))
+            let second=try BatchRecovery.reconcile(db:db,config:l.pair,pair:pair,currentBoot:boot,cycle:cycle,cancelled:{false},check:{try pair.verify()})
+            XCTAssertEqual(second.absent,[names[1]])
+            XCTAssertTrue(second.unresolved.isEmpty)
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            XCTAssertEqual(try db.capacities(),reserved)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),payload)
+            print("LITE_V015_BATCH_RECOVERY bytes_verified=true conflict_preserved=true absent_replanned=true restart=true no_filesystem_mutation=true")
+        }
+    }
+
     func testNewFileBatchRejectsUnsafeManifest() throws {
         func manifest(_ paths:[String])throws->RcloneNewFileBatch {
             try RcloneNewFileBatch(paths.map{.init(path:$0,size:1)})
