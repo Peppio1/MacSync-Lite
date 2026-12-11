@@ -1399,6 +1399,60 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testLocalRcloneBatchCancellationAndRestart()throws {
+        guard let executable=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
+            if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1" {throw LiteError.blocked("Required pinned Rclone fixture absent")}
+            throw XCTSkip("Pinned Rclone fixture not requested")
+        }
+        let helper=URL(fileURLWithPath:executable)
+        try lab{l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg","Album/c.jpg"]
+            let payload=Data(repeating:0x34,count:64*1024)
+            for name in names {try write(payload,name,under:l.source)}
+            // Fault injector: one real Rclone copy, then a cancellable
+            // stopped-progress worker. No detached child remains on cancel.
+            let wrapper=l.base.appendingPathComponent("batch-cancel")
+            let signal=l.base.appendingPathComponent("first-copy-done")
+            let escaped=helper.path.replacingOccurrences(of:"'",with:"'\\''")
+            let signalPath=signal.path.replacingOccurrences(of:"'",with:"'\\''")
+            let script="#!/bin/sh\nif [ \"$1\" != copy ]; then exec '"+escaped+"' \"$@\"; fi\nprev=''\nlast=''\nfor arg in \"$@\"; do prev=\"$last\"; last=\"$arg\"; done\n'"+escaped+"' copyto --config /dev/null --immutable -- \"$prev/Album/a.jpg\" \"$last/Album/a.jpg\" || exit $?\n/usr/bin/touch '"+signalPath+"'\nexec /bin/sleep 10\n"
+            try script.write(to:wrapper,atomically:true,encoding:.utf8)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            var stamp:FileStamp?
+            do {
+                let e=try engine(l,.rclone(wrapper))
+                e.experimentalLocalBatches=true
+                _=try e.verifyArchive([l.pair])
+                try localFixtureBudget(l)
+                XCTAssertThrowsError(try e.synchronize([l.pair],mirrorEnabled:true,cancelled:{fm.fileExists(atPath:signal.path)}))
+                XCTAssertTrue(fm.fileExists(atPath:signal.path))
+                let db=try SnapshotDatabase(url)
+                let pending=try db.batch(l.pair.id)
+                XCTAssertEqual(pending.map(\.path),names)
+                XCTAssertTrue(pending.allSatisfy{$0.quiescent})
+                XCTAssertTrue(try XCTUnwrap(db.isDirty(l.pair.id)))
+                let proof=try XCTUnwrap(pending.first?.localWorkspace)
+                XCTAssertTrue(pending.allSatisfy{$0.localWorkspace==proof})
+                let owned=try LocalBatchWorkspace.restore(proof,pair:BoundPair(l.pair),check:{})
+                stamp=try FileStamp(rawStat(owned.url.appendingPathComponent(names[0])))
+                for path in names {XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(path).path))}
+                for path in names.dropFirst(){XCTAssertFalse(fm.fileExists(atPath:owned.url.appendingPathComponent(path).path))}
+            }
+            let e=try engine(l,.rclone(helper))
+            e.experimentalLocalBatches=true
+            let next=try sync(e,[l.pair])
+            XCTAssertEqual(next.recoveredOperations,1)
+            XCTAssertEqual(next.copied,3)
+            XCTAssertTrue(try FileStamp(rawStat(l.target.appendingPathComponent(names[0]))).sameObject(XCTUnwrap(stamp)))
+            for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
+            XCTAssertFalse(try SnapshotDatabase(url).hasActiveBatch())
+            XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            print("LITE_V015_BATCH_CANCEL_LOCAL partial_real_copy=true stopped_worker=true journal_preserved=true exclusive_recovery=true resume_without_recopy=true")
+        }
+    }
+
     func testActualSMBBatchCrossPairMovePreservesOldMirrorUntilConfirmed()throws {
         let (root,helper)=try smb()
         try lab(root){a in try lab(root){b in
