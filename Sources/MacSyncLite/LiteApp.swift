@@ -16,6 +16,9 @@ private struct Settings: Codable, Equatable {
     var sync=SyncSchedule.standard
     // Optional fields permit decoding the pre-redesign configuration.
     var calendarPlan:LiteCalendarPlan?
+    // Persist the original calendar occurrence, including an early run.
+    var coordinatedCycle:LiteCoordinatedCycle?
+    var lastAutomaticSyncSlot:Date?
     var backgroundAtLogin:Bool?
     var reconnectSMB:Bool?
     var expectedDestinations:[String:DirectoryBinding]?
@@ -35,7 +38,13 @@ private final class Cancellation: @unchecked Sendable {
                 archive=LiteArchiveSummary(pairs:settings.pairs);saveArchive()
                 sourceHealth=[:];destinationHealth=[:];lastProbe=nil
             }
-            if settings.calendarPlan != oldValue.calendarPlan || settings.auditEnabled != oldValue.auditEnabled || settings.syncEnabled != oldValue.syncEnabled {
+            if settings.calendarPlan != oldValue.calendarPlan || settings.auditEnabled != oldValue.auditEnabled || settings.syncEnabled != oldValue.syncEnabled || settings.pairs != oldValue.pairs {
+                // A waiting cycle cannot authorize a synchronization using
+                // a snapshot from a different configuration. Do not discard
+                // durable state while loading settings at startup.
+                if ready,settings.coordinatedCycle?.terminal==false {
+                    settings.coordinatedCycle=nil
+                }
                 refreshCalendar(now:Date())
             }
         }
@@ -63,9 +72,18 @@ private final class Cancellation: @unchecked Sendable {
     private var rebindInFlight=false
     private var startupHandled=false
     static weak var current:Model?
-    private var auditFailureDate:Date?
     private var lastAuditAttempt:Date?
-    var auditFailedToday:Bool {auditFailureDate.map{Calendar.current.isDateInToday($0)} ?? false}
+    private let automaticAuditKinds=["Verifica archivio","Scansioni archivio","Scansione destinazione automatica"]
+    var coordinatedSyncLabel:String? {
+        guard settings.auditEnabled,settings.syncEnabled,plan.coordinatesSameDay else{return nil}
+        if let cycle=settings.coordinatedCycle,!cycle.terminal {
+            return cycle.phase == .awaitingSync ? "Dopo verifica connessioni":"Dopo scansione destinazione"
+        }
+        guard let audit=nextAudit,
+              let cycle=plan.coordinatedCycle(auditDue:audit,consumed:settings.lastAutomaticSyncSlot),
+              nextSync.map({$0 >= cycle.syncSlot}) ?? true else{return nil}
+        return "Dopo scansione destinazione"
+    }
     @Published var ready=false
     @Published var updateMode=false
     private var updateSession:SignedUpdateSession?
@@ -100,16 +118,23 @@ private final class Cancellation: @unchecked Sendable {
                 records=history
                 lastCycle=history.first{$0.kind == "Sincronizzazione"}
                 lastSync=lastCycle?.finished
-                lastAudit=history.first{["Verifica archivio","Scansioni archivio"].contains($0.kind) && $0.level == "Completato"}?.finished
-                let latestAudit=history.first{["Verifica archivio","Scansioni archivio"].contains($0.kind)}
+                lastAudit=history.first{automaticAuditKinds.contains($0.kind) && $0.level == "Completato"}?.finished
+                let latestAudit=history.first{automaticAuditKinds.contains($0.kind)}
                 lastAuditAttempt=latestAudit?.finished
-                if latestAudit?.level=="Errore"{auditFailureDate=latestAudit?.finished}
             }
             if settings.calendarPlan == nil {
                 // Do not silently convert old minute schedules into unattended daily writes.
                 settings.syncEnabled=false
                 settings.auditEnabled=false
                 settings.calendarPlan=LiteCalendarPlan()
+            }
+            if var cycle=settings.coordinatedCycle {
+                if settings.auditEnabled && settings.syncEnabled && plan.coordinatesSameDay {
+                    cycle.restoreAfterRestart()
+                    var cfg=settings;cfg.coordinatedCycle=cycle
+                    if cycle.terminal {cfg.lastAutomaticSyncSlot=max(cfg.lastAutomaticSyncSlot ?? cycle.syncSlot,cycle.syncSlot)}
+                    settings=cfg
+                } else {settings.coordinatedCycle=nil}
             }
             let now=Date()
             refreshCalendar(now:now)
@@ -127,7 +152,12 @@ private final class Cancellation: @unchecked Sendable {
     }
     private func refreshCalendar(now:Date) {
         nextAudit=settings.auditEnabled ? plan.nextAudit(after:now,last:lastAuditAttempt ?? lastAudit):nil
-        nextSync=settings.syncEnabled ? plan.nextSync(after:now):nil
+        nextSync=settings.syncEnabled ? plan.nextUnconsumedSync(after:now,consumed:settings.lastAutomaticSyncSlot):nil
+        if let cycle=settings.coordinatedCycle,!cycle.terminal,
+           settings.auditEnabled,settings.syncEnabled,plan.coordinatesSameDay,
+           cycle.phase == .awaitingAudit || cycle.phase == .auditRunning {
+            nextAudit=cycle.auditDue
+        }
     }
     private func storeRecord(_ value:LiteCycleRecord) {
         records.insert(value,at:0)
@@ -328,7 +358,11 @@ private final class Cancellation: @unchecked Sendable {
             }
         }
     }
-    private func configuredReady(audit:Bool)->Bool {
+    private func configuredReady(audit:Bool,destinationOnly:Bool=false)->Bool {
+        if destinationOnly {
+            let rows=settings.pairs.filter(\.hasDestination)
+            return !rows.isEmpty && rows.allSatisfy{destinationHealth[$0.id] == .ready}
+        }
         let rows=settings.pairs.filter{audit ? ($0.hasSource || $0.hasDestination):$0.isComplete}
         if !audit {return rows.contains{sourceHealth[$0.id] == .ready && destinationHealth[$0.id] == .ready}}
         return !rows.isEmpty && rows.allSatisfy{
@@ -339,22 +373,50 @@ private final class Cancellation: @unchecked Sendable {
         refreshHealth()
         guard ready,!busy,!paused,!updateMode,!probeInFlight else{return}
         let now=Date(),calendar=Calendar.current
+        if settings.auditEnabled,settings.syncEnabled,plan.coordinatesSameDay {
+            if settings.coordinatedCycle?.terminal != false,
+               let audit=nextAudit,(audit<=now || calendar.isDate(audit,inSameDayAs:now)),
+               let candidate=plan.coordinatedCycle(auditDue:audit,consumed:settings.lastAutomaticSyncSlot) {
+                settings.coordinatedCycle=candidate
+                guard ready else{return}
+            }
+            if var cycle=settings.coordinatedCycle,!cycle.terminal {
+                switch cycle.phase {
+                case .awaitingAudit:
+                    guard cycle.auditDue<=now,configuredReady(audit:true,destinationOnly:true),
+                          cycle.beginAudit() else{return}
+                    settings.coordinatedCycle=cycle
+                    guard ready else{return}
+                    start(audit:true,destinationOnly:true,automaticAudit:true,coordinatedSlot:cycle.syncSlot)
+                case .awaitingSync:
+                    guard configuredReady(audit:false),cycle.claimSync() else{return}
+                    var cfg=settings
+                    cfg.coordinatedCycle=cycle
+                    cfg.lastAutomaticSyncSlot=max(cfg.lastAutomaticSyncSlot ?? cycle.syncSlot,cycle.syncSlot)
+                    settings=cfg
+                    guard ready else{return}
+                    nextSync=plan.nextUnconsumedSync(after:now,consumed:cfg.lastAutomaticSyncSlot)
+                    start(audit:false)
+                case .auditRunning,.syncClaimed,.blocked:break
+                }
+                return
+            }
+        }
         if let due=nextAudit,due<=now {
             guard configuredReady(audit:true) else{return}
             nextAudit=plan.nextAudit(after:now,last:now)
-            start(audit:true);return
+            start(audit:true,automaticAudit:true);return
         }
         if let due=nextSync,due<=now {
             guard configuredReady(audit:false) else{return}
-            // Audit takes precedence on a shared day even if its configured time is later.
-            if let audit=nextAudit,calendar.isDate(audit,inSameDayAs:due) {return}
-            if auditFailedToday {nextSync=plan.nextSync(after:now);return}
-            nextSync=plan.nextSync(after:now)
+            settings.lastAutomaticSyncSlot=max(settings.lastAutomaticSyncSlot ?? due,due)
+            guard ready else{return}
+            nextSync=plan.nextUnconsumedSync(after:now,consumed:settings.lastAutomaticSyncSlot)
             start(audit:false)
         }
     }
-    func start(audit:Bool,sourceOnly:Bool=false,destinationOnly:Bool=false){
-        let scheduledAudit=audit && !sourceOnly && !destinationOnly
+    func start(audit:Bool,sourceOnly:Bool=false,destinationOnly:Bool=false,automaticAudit:Bool=false,coordinatedSlot:Date?=nil){
+        let scheduledAudit=audit && automaticAudit
         if probeInFlight {status="Controllo connessioni in corso.";return}
         let selected=settings.pairs.filter{row in
             sourceOnly ? row.hasSource:destinationOnly ? row.hasDestination:audit ? (row.hasSource || row.hasDestination):row.isComplete
@@ -365,7 +427,7 @@ private final class Cancellation: @unchecked Sendable {
         let cfg=settings, directory=state, flag=Cancellation(),cycle=UUID()
         let retained=records.map(\.id)
         let began=Date()
-        let kind=sourceOnly ? "Scansione sorgente":destinationOnly ? "Scansione destinazione":audit ? "Scansioni archivio":"Sincronizzazione"
+        let kind=sourceOnly ? "Scansione sorgente":destinationOnly ? (scheduledAudit ? "Scansione destinazione automatica":"Scansione destinazione"):audit ? "Scansioni archivio":"Sincronizzazione"
         cancel=flag;busy=true;operationStarted=began;progress=LiteProgress(phase:kind,scanning:audit)
         status=kind+" in corso…"
         DispatchQueue.global(qos:.utility).async {
@@ -392,7 +454,6 @@ private final class Cancellation: @unchecked Sendable {
                 switch outcome {
                 case .success(let value):
                     if audit {
-                        if scheduledAudit {self.lastAudit=now;self.auditFailureDate=nil}
                         var summary=self.archive.pairs==cfg.pairs ? self.archive:LiteArchiveSummary(pairs:cfg.pairs)
                         if let totals=value.sourceTotals,!destinationOnly {summary.source=totals;summary.sourceDate=now}
                         if let totals=value.destinationTotals {summary.destination=totals;summary.destinationDate=now;summary.destinationCapacity=value.destinationCapacity}
@@ -415,7 +476,6 @@ private final class Cancellation: @unchecked Sendable {
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
                     }
                 case .failure(let error):
-                    if scheduledAudit {self.auditFailureDate=now}
                     if !audit {self.lastSync=now;self.result=nil;self.archive.destinationCapacity=nil;self.saveArchive()}
                     self.status="Operazione sospesa: "+error.localizedDescription
                 }
@@ -430,12 +490,23 @@ private final class Cancellation: @unchecked Sendable {
                 self.storeRecord(record)
                 if scheduledAudit {
                     self.lastAuditAttempt=now
+                    let success=record.level=="Completato" && !flag.isCancelled()
+                    if success {self.lastAudit=now}
                     self.nextAudit=self.settings.auditEnabled ? self.plan.nextAudit(after:now,last:now):nil
-                    // Preserve a synchronization waiting for today's audit.
-                    if self.auditFailedToday,let next=self.nextSync,Calendar.current.isDate(next,inSameDayAs:now) {
-                        self.nextSync=self.plan.nextSync(after:now)
+                    if let slot=coordinatedSlot,var coordinated=self.settings.coordinatedCycle,
+                       coordinated.syncSlot==slot,coordinated.finishAudit(success:success) {
+                        var updated=self.settings
+                        updated.coordinatedCycle=coordinated
+                        if !success {
+                            updated.lastAutomaticSyncSlot=max(updated.lastAutomaticSyncSlot ?? slot,slot)
+                            self.status+=" — Sincronizzazione automatica concatenata sospesa."
+                        } else {
+                            self.status+=" — Sincronizzazione automatica in attesa di avvio."
+                        }
+                        self.settings=updated
+                        self.nextSync=self.plan.nextUnconsumedSync(after:now,consumed:updated.lastAutomaticSyncSlot)
                     }
-                } else if !audit,let next=self.nextSync,next<=now {self.nextSync=self.plan.nextSync(after:now)}
+                }
                 if self.quitPending {self.quitPending=false;NSApp.reply(toApplicationShouldTerminate:true)}
                 else {self.refreshHealth(force:true)}
             }
@@ -694,6 +765,9 @@ private struct LiteFolderZone:View {
     private var overview:some View {
         VStack(alignment:.leading,spacing:8){
             operationPanel
+            if let coordination=model.coordinatedSyncLabel {
+                Label("Sincronizzazione automatica: "+coordination,systemImage:"calendar.badge.clock").font(.caption).foregroundStyle(.secondary)
+            }
             LitePanel("Ultima sincronizzazione",icon:"checkmark.circle",compact:true){
                 HStack{
                     Text(model.lastCycle.map{liteDate($0.finished)+" · Durata "+liteDuration($0)} ?? "Nessuna sincronizzazione registrata").font(.caption).foregroundStyle(.secondary)
@@ -880,7 +954,7 @@ private struct LiteFolderZone:View {
                             }
                         }
                         timeEditor(audit:false)
-                        Text("Prossima: "+liteDate(model.nextSync)).font(.caption).foregroundStyle(.secondary)
+                        Text("Prossima: "+(model.coordinatedSyncLabel ?? liteDate(model.nextSync))).font(.caption).foregroundStyle(.secondary)
                     }.frame(maxWidth:.infinity,alignment:.topLeading)
                     Divider()
                     VStack(alignment:.leading,spacing:10){
@@ -891,7 +965,8 @@ private struct LiteFolderZone:View {
                     }.frame(maxWidth:.infinity,alignment:.topLeading)
                 }
                 Divider()
-                Label("Le scansioni automatiche aggiornano sorgenti e destinazioni. Se previste nello stesso giorno, la sincronizzazione attende la conclusione delle scansioni. Un errore sospende la sincronizzazione di quel giorno.",systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
+                Toggle("Coordina scansione destinazione e sincronizzazione",isOn:Binding(get:{model.plan.coordinatesSameDay},set:{v in model.changePlan{$0.coordinateSameDay=v}}))
+                Label("Nello stesso giorno: scansione destinazione, poi sincronizzazione immediata (scansione sorgenti e trasferimenti), indipendentemente dagli orari. Un errore o annullamento sospende il ciclo concatenato.",systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
             }.disabled(locked)
             LitePanel("Avvio e background",icon:"power"){
                 Toggle("Avvia al login macOS",isOn:Binding(get:{login.enabled},set:{login.setEnabled($0)})).disabled(!login.isAvailable || locked)
