@@ -1120,19 +1120,10 @@ public final class MirrorEngine {
                             // is required before any reconciliation.
                             try db.markBatchQuiescent(plan.config.id)
                             try check(plan.pair,cancelled)
-                            // Capture only known temporary ancestors after the
-                            // worker exits. Failure to capture never authorizes
-                            // deletion; reconciliation still verifies each file.
-                            let captured=workspace.flatMap{try? $0.captureDirectories(manifest,check:{try self.check(plan.pair,cancelled)})}
+                            // BatchRecovery owns both exclusive publication and
+                            // empty-only workspace cleanup, including restart.
                             let outcome=try BatchRecovery.reconcile(db:db,config:plan.config,pair:plan.pair,currentBoot:bootSession,
                                 cycle:cycle,cancelled:cancelled,check:{try self.check(plan.pair,cancelled)})
-                            if let workspace,let captured,outcome.unresolved.isEmpty {
-                                // Nonempty workspaces (partial/foreign files)
-                                // stay intact. Cleanup cannot change file results.
-                                if (try? workspace.pruneEmptyDirectories(captured,check:{try self.check(plan.pair,cancelled)})) != true {
-                                    try db.log(plan.config.id,"lotto-temporanei","Area temporanea conservata: elementi non rimossi")
-                                }
-                            }
                             for record in records {
                                 consumedBatchPaths.insert(record.path);completed+=1
                                 if let entry=outcome.confirmed[record.path] {
