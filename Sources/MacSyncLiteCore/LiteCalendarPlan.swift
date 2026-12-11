@@ -45,6 +45,35 @@ public struct LiteCalendarPlan: Codable, Equatable, Sendable {
         return LiteCoordinatedCycle(auditDue:auditDue,syncSlot:slot)
     }
 
+    /// Single decision used by the application's scheduler. No filesystem,
+    /// process or persistence work here: the app commits the returned state
+    /// before launching either operation.
+    public enum Dispatch:Equatable,Sendable {
+        case independent,wait,reserve(LiteCoordinatedCycle),audit(LiteCoordinatedCycle),sync(LiteCoordinatedCycle)
+    }
+
+    public func coordinatedDispatch(now:Date,auditDue:Date?,consumed:Date?,
+                                    cycle:LiteCoordinatedCycle?,auditEnabled:Bool,syncEnabled:Bool,
+                                    hasCompletePair:Bool,destinationReady:Bool,sourceAndTargetReady:Bool,
+                                    calendar:Calendar = .current)->Dispatch {
+        guard coordinatesSameDay,auditEnabled,syncEnabled,hasCompletePair else{return .independent}
+        if var active=cycle,!active.terminal {
+            switch active.phase {
+            case .awaitingAudit:
+                guard active.auditDue<=now,destinationReady,active.beginAudit() else{return .wait}
+                return .audit(active)
+            case .awaitingSync:
+                guard sourceAndTargetReady,active.claimSync() else{return .wait}
+                return .sync(active)
+            case .auditRunning:return .wait
+            case .syncClaimed,.blocked:return .independent
+            }
+        }
+        guard let auditDue,(auditDue<=now || calendar.isDate(auditDue,inSameDayAs:now)),
+              let candidate=coordinatedCycle(auditDue:auditDue,consumed:consumed,calendar:calendar) else{return .independent}
+        return .reserve(candidate)
+    }
+
     public func nextAudit(after now:Date,last:Date?,calendar:Calendar = .current)->Date? {
         guard (1...365).contains(auditDays),(0...23).contains(auditHour),(0...59).contains(auditMinute) else{return nil}
         let base=calendar.startOfDay(for:last ?? now)
