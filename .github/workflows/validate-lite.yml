@@ -95,6 +95,8 @@ jobs:
           grep -F 'LITE_V014_LOCAL_RCLONE metadata_move=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V015_BATCH_LOCAL_PUBLICATION rclone_staging=true exclusive=true conflict_preserved=true journal_cleared=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V015_BATCH_LOCAL_WORKSPACE owned=true empty_only=true unknown_preserved=true no_recursive_delete=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CANCEL_LOCAL partial_real_copy=true stopped_worker=true journal_preserved=true exclusive_recovery=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_E2E_LOCAL files=24' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_TIMING scope=local' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_TIMING scope=smb' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_BATCH_EXPERIMENT scope=local' "$RUNNER_TEMP/lite-smb.log"
