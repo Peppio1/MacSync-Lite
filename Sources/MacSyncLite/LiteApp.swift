@@ -76,7 +76,7 @@ private final class Cancellation: @unchecked Sendable {
     private var lastAuditAttempt:Date?
     private let automaticAuditKinds=["Verifica archivio","Scansioni archivio","Scansione destinazione automatica"]
     var coordinatedSyncLabel:String? {
-        guard settings.auditEnabled,settings.syncEnabled,plan.coordinatesSameDay else{return nil}
+        guard settings.auditEnabled,settings.syncEnabled,plan.coordinatesSameDay,settings.pairs.contains(where:{$0.isComplete}) else{return nil}
         if let cycle=settings.coordinatedCycle,!cycle.terminal {
             return cycle.phase == .awaitingSync ? "Dopo verifica connessioni":"Dopo scansione destinazione"
         }
@@ -374,34 +374,30 @@ private final class Cancellation: @unchecked Sendable {
         refreshHealth()
         guard ready,!busy,!paused,!updateMode,!probeInFlight else{return}
         let now=Date(),calendar=Calendar.current
-        if settings.auditEnabled,settings.syncEnabled,plan.coordinatesSameDay {
-            if settings.coordinatedCycle?.terminal != false,
-               let audit=nextAudit,(audit<=now || calendar.isDate(audit,inSameDayAs:now)),
-               let candidate=plan.coordinatedCycle(auditDue:audit,consumed:settings.lastAutomaticSyncSlot) {
-                settings.coordinatedCycle=candidate
-                guard ready else{return}
-            }
-            if var cycle=settings.coordinatedCycle,!cycle.terminal {
-                switch cycle.phase {
-                case .awaitingAudit:
-                    guard cycle.auditDue<=now,configuredReady(audit:true,destinationOnly:true),
-                          cycle.beginAudit() else{return}
-                    settings.coordinatedCycle=cycle
-                    guard ready else{return}
-                    start(audit:true,destinationOnly:true,automaticAudit:true,coordinatedSlot:cycle.syncSlot)
-                case .awaitingSync:
-                    guard configuredReady(audit:false),cycle.claimSync() else{return}
-                    var cfg=settings
-                    cfg.coordinatedCycle=cycle
-                    cfg.lastAutomaticSyncSlot=max(cfg.lastAutomaticSyncSlot ?? cycle.syncSlot,cycle.syncSlot)
-                    settings=cfg
-                    guard ready else{return}
-                    nextSync=plan.nextUnconsumedSync(after:now,consumed:cfg.lastAutomaticSyncSlot)
-                    start(audit:false)
-                case .auditRunning,.syncClaimed,.blocked:break
-                }
-                return
-            }
+        switch plan.coordinatedDispatch(now:now,auditDue:nextAudit,consumed:settings.lastAutomaticSyncSlot,
+            cycle:settings.coordinatedCycle,auditEnabled:settings.auditEnabled,syncEnabled:settings.syncEnabled,
+            hasCompletePair:settings.pairs.contains(where:{ $0.isComplete }),
+            destinationReady:configuredReady(audit:true,destinationOnly:true),
+            sourceAndTargetReady:configuredReady(audit:false),calendar:calendar) {
+        case .independent:break
+        case .wait:return
+        case .reserve(let cycle):
+            settings.coordinatedCycle=cycle
+            return
+        case .audit(let cycle):
+            settings.coordinatedCycle=cycle
+            guard ready else{return}
+            start(audit:true,destinationOnly:true,automaticAudit:true,coordinatedSlot:cycle.syncSlot)
+            return
+        case .sync(let cycle):
+            var cfg=settings
+            cfg.coordinatedCycle=cycle
+            cfg.lastAutomaticSyncSlot=max(cfg.lastAutomaticSyncSlot ?? cycle.syncSlot,cycle.syncSlot)
+            settings=cfg
+            guard ready else{return}
+            nextSync=plan.nextUnconsumedSync(after:now,consumed:cfg.lastAutomaticSyncSlot)
+            start(audit:false)
+            return
         }
         if let due=nextAudit,due<=now {
             guard configuredReady(audit:true) else{return}
@@ -759,7 +755,7 @@ private struct LiteFolderZone:View {
             if model.busy {Button{model.stop()}label:{Label("Interrompi",systemImage:"stop.circle")}}
             else {Button{model.togglePause()}label:{Label(model.paused ? "Riprendi":"Sospendi",systemImage:model.paused ? "play":"pause")}.disabled(!model.ready)}
             Spacer()
-            let next=[model.nextAudit,model.nextSync].compactMap{$0}.min()
+            let next=model.coordinatedSyncLabel != nil ? model.nextAudit : [model.nextAudit,model.nextSync].compactMap{$0}.min()
             Text("Prossimo: "+liteDate(next)).font(.caption.weight(.medium)).foregroundStyle(MacSyncColors.blue(scheme))
         }.padding(10).background(MacSyncColors.panel(scheme))
     }
