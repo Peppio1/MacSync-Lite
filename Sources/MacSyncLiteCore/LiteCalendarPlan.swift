@@ -32,12 +32,16 @@ public struct LiteCalendarPlan: Codable, Equatable, Sendable {
 
     /// Keep a consumed slot consumed even if a coordinated sync ran early.
     public func nextUnconsumedSync(after now:Date,consumed:Date?,calendar:Calendar = .current)->Date? {
-        nextSync(after:max(now,consumed ?? now),calendar:calendar)
+        guard let consumed else{return nextSync(after:now,calendar:calendar)}
+        // A schedule edit after an early run must not create another automatic
+        // occurrence on the same local calendar day.
+        let end=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:consumed)) ?? consumed
+        return nextSync(after:max(now,end.addingTimeInterval(-1)),calendar:calendar)
     }
 
     public func coordinatedCycle(auditDue:Date,consumed:Date?,calendar:Calendar = .current)->LiteCoordinatedCycle? {
         guard coordinatesSameDay,let slot=syncSlot(on:auditDue,calendar:calendar),
-              consumed.map({$0 < slot}) ?? true else{return nil}
+              consumed.map({$0 < slot && !calendar.isDate($0,inSameDayAs:slot)}) ?? true else{return nil}
         return LiteCoordinatedCycle(auditDue:auditDue,syncSlot:slot)
     }
 
