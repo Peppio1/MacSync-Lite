@@ -8,11 +8,11 @@ Anziché rileggere l'intero archivio remoto a ogni sincronizzazione, conserva un
 
 ## Download
 
-[![Scarica MacSync-Lite v0.1.3 per macOS](https://img.shields.io/badge/Scarica%20MacSync--Lite-v0.1.3%20DMG-1671C5?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.3/MacSync-Lite-v0.1.3-universal.dmg)
+[![Scarica MacSync-Lite v0.1.5 per macOS](https://img.shields.io/badge/Scarica%20MacSync--Lite-v0.1.5%20DMG-1671C5?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/MacSync-Lite-v0.1.5-universal.dmg)
 
-**[Scarica direttamente il DMG Universal (76,7 MB)](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.3/MacSync-Lite-v0.1.3-universal.dmg)**
+**[Scarica direttamente il DMG Universal (76,3 MB)](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/MacSync-Lite-v0.1.5-universal.dmg)**
 
-[Ultima release disponibile](https://github.com/Peppio1/MacSync-Lite/releases/latest) · [Archivio ZIP](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.3/MacSync-Lite-v0.1.3-universal.zip) · [Checksum SHA-256](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.3/SHA256SUMS) · [Note di rilascio](https://github.com/Peppio1/MacSync-Lite/releases/tag/v0.1.3)
+[Ultima release disponibile](https://github.com/Peppio1/MacSync-Lite/releases/latest) · [Archivio ZIP](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/MacSync-Lite-v0.1.5-universal.zip) · [Checksum SHA-256](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/SHA256SUMS) · [Note di rilascio](https://github.com/Peppio1/MacSync-Lite/releases/tag/v0.1.5)
 
 | Requisito | Compatibilità |
 | --- | --- |
@@ -20,19 +20,19 @@ Anziché rileggere l'intero archivio remoto a ogni sincronizzazione, conserva un
 | Processore | Apple Silicon e Intel (Universal) |
 | Sorgenti | Cartelle locali |
 | Destinazioni | Cartelle locali, volumi esterni e condivisioni SMB |
-| Versione pubblicata | v0.1.3 — Build 4, aggiornamento per il collaudo operativo |
+| Versione pubblicata | v0.1.5 — Build 6 — pubblicata l'11 dicembre 2026 |
 
 > **Aggiornamento:** usa Impostazioni → Aggiornamenti. È consigliata una nuova scansione destinazione per aggiornare inventario e capacità stimata; obbligatoria se non ancora inizializzata.
 
-## Novità della v0.1.3
+## Novità della v0.1.5
 
-- Riconoscimento dei percorsi equivalenti per maiuscole/minuscole e Unicode, conservando accenti e nomi effettivi.
-- Cancellazioni indipendenti dalle copie fallite; protezione dei possibili spostamenti non completati.
-- Aggiornamento automatico dei dati sorgenti dall'inventario già effettuato durante la sincronizzazione, quando completo.
-- Registro CSV/TXT dettagliato con percorsi e motivi degli errori.
-- Verifica e riparazione della registrazione di avvio al login, monitoraggio SMB e risveglio in background.
+- Rclone raggruppa i nuovi file in lotti fino a 32 file / 128 MiB; gli aggiornamenti di file esistenti restano individuali.
+- Journal persistente e recupero mirato dei trasferimenti interrotti; isolamento degli errori e pulizia prudente dei temporanei locali verificati.
+- Coordinamento automatico delle pianificazioni nello stesso giorno (attivo di default): scansione destinazione, quindi sincronizzazione con scansione sorgenti; nessun secondo avvio automatico all'orario originale. Scansione fallita o annullata: ciclo concatenato sospeso.
+- Mantiene le esclusioni di `.DS_Store` e `._*`, le protezioni per spostamenti, la velocità media e Rclone per tutte le destinazioni.
+- Validazione finale locale, SMB di laboratorio, migrazioni da v0.1.3/v0.1.4, UI e Sparkle completata. Benchmark finale su 24 file da 64 KiB: circa 14,22× locale e 2,64× SMB loopback rispetto al percorso individuale; non rappresenta le prestazioni sulla VPN aziendale.
 
-[Note v0.1.3](docs/RELEASE_v0.1.3.md) · [Note v0.1.2](docs/RELEASE_v0.1.2.md) · [Note v0.1.1](docs/RELEASE_v0.1.1.md)
+[Note v0.1.5](docs/RELEASE_v0.1.5.md) · [Note v0.1.4](docs/RELEASE_v0.1.4.md) · [Note v0.1.3](docs/RELEASE_v0.1.3.md)
 
 ## Funzionalità principali
 
@@ -42,11 +42,11 @@ Anziché rileggere l'intero archivio remoto a ogni sincronizzazione, conserva un
 - **Più coppie di cartelle:** le coppie incomplete non impediscono le scansioni indipendenti; percorsi indipendenti, selezionabili anche tramite trascinamento (drag and drop).
 - **Scansioni separate:** conteggi cumulativi di file, cartelle e dimensione delle sorgenti e delle destinazioni; date delle ultime scansioni riuscite e stima dello spazio libero sulla destinazione.
 - **Nomi incompatibili:** rettifica automatica sulla sorgente, con suffissi numerici in caso di collisione; disattivabile.
-- **Pianificazione:** sincronizzazione giornaliera o nei giorni della settimana selezionati; scansioni automatiche ogni N giorni. Se cadono nello stesso giorno, le scansioni hanno precedenza sulla sincronizzazione.
+- **Pianificazione:** sincronizzazione giornaliera o nei giorni della settimana selezionati; scansioni automatiche ogni N giorni. Se cadono nello stesso giorno, il coordinamento (attivo di default) attende l'orario della scansione destinazione e avvia la sincronizzazione solo dopo il suo successo.
 - **Monitoraggio delle operazioni:** avanzamento, tempi, velocità effettiva Rclone quando disponibile, velocità media e percorso corrente; stima del tempo residuo quando calcolabile.
 - **Registro attività persistente:** riepiloghi e dettagli dei file nuovi, aggiornati, eliminati, rettificati, saltati ed errori; ricerca, paginazione, apertura dei percorsi ancora disponibili nel Finder o nell'app predefinita ed esportazione TXT/CSV dettagliata dei log.
 - **Avvio automatico e background:** avvio al login con verifica e riparazione della registrazione, avvio nascosto opzionale e gestione dalla barra dei menu di macOS.
-- **Connessioni SMB:** trasferimenti esclusivamente tramite Rclone diretto, controllo dell'identità della destinazione e tentativo opzionale di rimontaggio automatico usando le credenziali autorizzate da macOS.
+- **Connessioni SMB:** trasferimenti tramite Rclone, anche per volumi locali, controllo dell'identità della destinazione e tentativo opzionale di rimontaggio automatico usando le credenziali autorizzate da macOS.
 - **Aggiornamenti integrati:** ricerca automatica giornaliera o manuale, download e installazione tramite Sparkle con conferma, backup preventivo locale e verifica delle firme digitali.
 
 ## Come funziona
@@ -68,7 +68,7 @@ L'interfaccia SwiftUI è organizzata in tre schede:
 | --- | --- |
 | **Panoramica** | Operazione attuale, avanzamento, ultima sincronizzazione, risultati consultabili, coppie di cartelle e dati cumulativi delle scansioni e spazio libero stimato. |
 | **Registro attività** | Storico persistente, filtri, ricerca, dettagli delle operazioni ed esportazione dei log. |
-| **Impostazioni** | Pianificazione, sicurezza, avvio automatico, background, riconnessione SMB aggiornamenti software e azzeramento dati locali. |
+| **Impostazioni** | Pianificazione, sicurezza, avvio automatico, background, riconnessione SMB, aggiornamenti software e azzeramento dati locali. |
 
 ## Installazione e primo utilizzo
 
@@ -85,7 +85,7 @@ MacSync-Lite e MacSync possono essere installati contemporaneamente. **Non utili
 
 ## Sicurezza e limiti
 
-> MacSync-Lite v0.1.3 aggiorna la prima versione pubblica per il collaudo operativo. La sincronizzazione speculare non sostituisce un backup indipendente.
+> MacSync-Lite v0.1.5 è una release pubblicata e validata in laboratorio; resta il collaudo operativo sull'archivio reale. La sincronizzazione speculare non sostituisce un backup indipendente.
 
 Il motore mantiene controlli sulle identità delle cartelle, sulla disponibilità dei volumi, sui conflitti di percorso e sulle cancellazioni massive. Se un'operazione lascia uno stato incerto, il recupero mirato tenta di verificarne l'esito. In caso di divergenza o identità non confermabile, è necessaria una verifica archivio esplicita. Se dopo un arresto anomalo non è possibile dimostrare la terminazione del processo di trasferimento, può essere necessario riavviare il Mac.
 
@@ -103,7 +103,7 @@ I test locali, i test SMB in laboratorio, la compilazione Universal e i test di 
 
 Dopo la prima installazione, utilizza **Impostazioni → Aggiornamenti** per controllare le nuove versioni. MacSync-Lite dispone di un proprio feed Sparkle firmato, separato da quello di MacSync.
 
-Gli aggiornamenti vengono installati previa conferma e dopo il backup della configurazione e del database locale. La v0.1.3 mantiene la chiave pubblica Sparkle e l'identificativo della v0.1.0, consentendo l'aggiornamento dall'applicazione.
+Gli aggiornamenti vengono installati previa conferma e dopo il backup della configurazione e del database locale. La v0.1.5 mantiene la chiave pubblica Sparkle e l'identificativo della v0.1.0, consentendo l'aggiornamento dall'applicazione.
 
 ---
 
