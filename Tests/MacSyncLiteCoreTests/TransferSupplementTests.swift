@@ -1498,6 +1498,51 @@ final class TransferSupplementTests:XCTestCase {
         print("LITE_V015_BATCH_E2E_SMB files=\(names.count) bytes=\(payload.count*names.count) individual_s=\(single) grouped_s=\(grouped) speedup=\(single/grouped)")
     }
 
+    func testLocalRcloneBatchEndToEndTiming()throws {
+        guard let executable=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
+            if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1" {throw LiteError.blocked("Required pinned Rclone fixture absent")}
+            throw XCTSkip("Pinned Rclone fixture not requested")
+        }
+        let helper=URL(fileURLWithPath:executable)
+        let names=(0..<24).map{String(format:"Album %02d/Photo à %02d.jpg",$0/6,$0)}
+        let payload=Data(repeating:0x42,count:64*1024)
+        func measure(_ grouped:Bool)throws->Double {
+            var elapsed=0.0
+            try lab{l in
+                for name in names {try write(payload,name,under:l.source)}
+                let e=try engine(l,.rclone(helper))
+                e.experimentalLocalBatches=grouped
+                _=try e.verifyArchive([l.pair])
+                try localFixtureBudget(l)
+                var sides:[MirrorEngine.ScanSide]=[]
+                var observedBatch=false
+                let start=ProcessInfo.processInfo.systemUptime
+                let result=try e.synchronize([l.pair],mirrorEnabled:true,onScan:{sides.append($0)},onProgress:{p in
+                    if p.phase=="Trasferimento lotto"{observedBatch=true}
+                })
+                elapsed=ProcessInfo.processInfo.systemUptime-start
+                XCTAssertEqual(result.copied,names.count)
+                XCTAssertEqual(result.errors,0)
+                XCTAssertEqual(observedBatch,grouped)
+                XCTAssertTrue(sides.allSatisfy{$0 == .source})
+                for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
+                let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                XCTAssertFalse(try db.hasActiveBatch())
+                XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+                let scratch=l.target.appendingPathComponent(LiteScanner.staging)
+                XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath:scratch.path).isEmpty)
+                XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            }
+            return elapsed
+        }
+        let single=try measure(false)
+        let grouped=try measure(true)
+        XCTAssertGreaterThan(single,0)
+        XCTAssertGreaterThan(grouped,0)
+        // Do not impose a speed threshold on shared hosted runners.
+        print("LITE_V015_BATCH_E2E_LOCAL files=\(names.count) bytes=\(payload.count*names.count) individual_s=\(single) grouped_s=\(grouped) speedup=\(single/grouped)")
+    }
+
     func testActualSMBBriefRclonePerformanceExperiment()throws {
         let (root,helper)=try smb()
         try briefPerformance(nil,helper:helper,label:"local")
