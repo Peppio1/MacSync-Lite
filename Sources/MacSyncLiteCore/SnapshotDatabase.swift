@@ -378,6 +378,7 @@ final class SnapshotDatabase {
         let manifest=try RcloneNewFileBatch(intents.map{record in
             guard record.pair==id,record.kind == .copy,record.previous==nil,
                   !record.quiescent,record.bootSession==first.bootSession,
+                  record.localWorkspace==first.localWorkspace,
                   let source=record.source,source.kind == .file,
                   exact(record.originalSourcePath ?? record.path,record.path) else {
                 throw MountedCopyError.invalidMapping
@@ -389,6 +390,9 @@ final class SnapshotDatabase {
             guard try pending(id)==nil,try deferred(id).isEmpty,
                   let binding=try self.binding(id),try isDirty(id)==false else {
                 throw LiteError.blocked("Snapshot o operazioni precedenti non riconciliati")
+            }
+            if let workspace=first.localWorkspace {
+                guard workspace.valid(for:binding) else{throw MountedCopyError.invalidMapping}
             }
             let index=try batchAliasIndex(id)
             for item in manifest.items {
