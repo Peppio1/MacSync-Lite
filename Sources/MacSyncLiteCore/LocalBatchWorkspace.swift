@@ -106,11 +106,21 @@ struct LocalBatchWorkspace {
     /// No scan of the workspace or of the configured destination is needed.
     /// Never capture a file or a directory outside the expected path set.
     func captureDirectories(_ manifest:RcloneNewFileBatch,check:()throws->Void)throws->[String:FileStamp] {
+        try captureDirectories(paths:manifest.items.map(\.path),check:check)
+    }
+
+    /// The remaining journal may contain just one member after a restart.
+    /// Capture only ancestors of these exact, already registered paths.
+    func captureDirectories(paths members:[String],check:()throws->Void)throws->[String:FileStamp] {
+        guard (1...RcloneNewFileBatch.maximumFiles).contains(members.count),
+              members.allSatisfy({WindowsPathSafety.validRelativePath($0) && !LiteScanner.ignoredPath($0)}) else {
+            throw MountedCopyError.unsafeFile
+        }
         try verify(check:check)
         var paths=Set<String>()
-        for item in manifest.items {
+        for member in members {
             var prefix=""
-            for part in item.path.split(separator:"/").dropLast() {
+            for part in member.split(separator:"/").dropLast() {
                 prefix=prefix.isEmpty ? String(part):prefix+"/"+part
                 paths.insert(prefix)
             }
