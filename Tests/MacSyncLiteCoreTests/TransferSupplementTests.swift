@@ -673,6 +673,64 @@ final class TransferSupplementTests:XCTestCase {
         print("LITE_V014_METADATA_MOVE bidirectional=true unknown_preserved=true ignored_metadata=true average=true")
     }
 
+    func testLocalBatchRecoveryUsesPersistedWorkspaceProof()throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["a.jpg","b.jpg","c.jpg"]
+            let payload=Data([1,2,3])
+            for name in names {try write(payload,name,under:l.source)}
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let pair=try BoundPair(l.pair)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let boot=MutationIntent.currentBootSession()
+            let workspace=try LocalBatchWorkspace.create(pair:pair,check:{try pair.verify()})
+            let records=try names.map{path -> MutationIntent in
+                var record=MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:[:],bootSession:boot)
+                record.localWorkspace=workspace.proof
+                return record
+            }
+            do {
+                let db=try SnapshotDatabase(url)
+                var mixed=records
+                mixed[1].localWorkspace=nil
+                XCTAssertThrowsError(try db.beginNewFileBatch(mixed))
+                XCTAssertFalse(try db.hasActiveBatch())
+                try db.beginNewFileBatch(records)
+                // Synthetic completed/invalid/missing worker output in the
+                // isolated test workspace; no real subprocess is running.
+                try write(payload,names[0],under:workspace.url)
+                try write(Data([4,5,6]),names[1],under:workspace.url)
+                for name in names.prefix(2) {
+                    let date=try XCTUnwrap(fm.attributesOfItem(atPath:l.source.appendingPathComponent(name).path)[.modificationDate] as? Date)
+                    try fm.setAttributes([.modificationDate:date],ofItemAtPath:workspace.url.appendingPathComponent(name).path)
+                }
+                XCTAssertThrowsError(try BatchRecovery.reconcile(db:db,config:l.pair,pair:pair,
+                    currentBoot:boot,cancelled:{false},check:{try pair.verify()}))
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[0]).path))
+                try db.markBatchQuiescent(l.pair.id)
+            }
+            let db=try SnapshotDatabase(url)
+            XCTAssertEqual(try db.batch(l.pair.id).first?.localWorkspace,workspace.proof)
+            let result=try BatchRecovery.reconcile(db:db,config:l.pair,pair:pair,
+                currentBoot:boot,cycle:UUID(),cancelled:{false},check:{try pair.verify()})
+            XCTAssertEqual(Set(result.confirmed.keys),[names[0]])
+            XCTAssertEqual(Set(result.absent),Set(names.dropFirst()))
+            XCTAssertTrue(result.unresolved.isEmpty)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),payload)
+            XCTAssertEqual(try Data(contentsOf:workspace.url.appendingPathComponent(names[1])),Data([4,5,6]))
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[1]).path))
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertFalse(try XCTUnwrap(db.isDirty(l.pair.id)))
+            print("LITE_V015_BATCH_LOCAL_RECOVERY durable_identity=true unknown_worker_blocked=true staged_salvaged=true corrupt_preserved=true missing_replanned=true")
+        }
+    }
+
     func testLocalRcloneBatchExclusivePublication()throws {
         guard let helper=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
             if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1" {
