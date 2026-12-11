@@ -41,6 +41,7 @@ jobs:
           grep -F 'LITE_V015_BATCH_LOCAL_RECOVERY durable_identity=true unknown_worker_blocked=true staged_salvaged=true corrupt_preserved=true missing_replanned=true' "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_V015_BATCH_LOCAL_RECOVERY_LAST_MEMBER verified=true empty_workspace_removed=true' "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_COORDINATED_CALENDAR same_day=true durable=true failure_blocked=true no_duplicate=true midnight=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_COORDINATED_DISPATCH actual_policy=true earlier_later_equal=true offline_wait=true incomplete_independent=true no_duplicate=true' "$RUNNER_TEMP/lite-local.log"
   smb:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15
