@@ -28,8 +28,20 @@
         model.settings.syncEnabled=true
         model.settings.mirror=true
         model.settings.rectify=true
-        model.nextAudit=now.addingTimeInterval(86400*5)
-        model.nextSync=now.addingTimeInterval(86400)
+        // Render the actual shared-day schedule, independent of runner date.
+        let calendar=Calendar.current
+        let day=calendar.startOfDay(for:calendar.date(byAdding:.day,value:1,to:now)!)
+        let audit=calendar.date(bySettingHour:12,minute:0,second:0,of:day)!
+        let slot=calendar.date(bySettingHour:8,minute:0,second:0,of:day)!
+        model.changePlan{$0.weekdays=Set(1...7);$0.syncHour=8;$0.auditHour=12}
+        model.nextAudit=audit
+        model.nextSync=slot
+        var coordinated=LiteCoordinatedCycle(auditDue:audit,syncSlot:slot)
+        model.settings.coordinatedCycle=coordinated
+        guard model.coordinatedSyncLabel=="Dopo scansione destinazione",
+              model.nextOperationLabel=="Scansione destinazione: "+liteDate(audit) else {
+            throw LiteError.blocked("Incorrect scheduled audit label")
+        }
         model.lastAudit=now.addingTimeInterval(-3600)
         model.lastSync=now
         var result=MirrorResult()
@@ -44,6 +56,15 @@
         try render(content(.overview),name:"01-panoramica-chiaro",scheme:.light,width:1180,height:820,directory:directory)
         try render(content(.logs),name:"02-registro-chiaro",scheme:.light,width:1180,height:820,directory:directory)
         try render(content(.settings),name:"03-impostazioni-chiaro",scheme:.light,width:1180,height:820,directory:directory)
+        guard coordinated.beginAudit(),coordinated.finishAudit(success:true) else{
+            throw LiteError.blocked("Invalid coordinated fixture")
+        }
+        model.settings.coordinatedCycle=coordinated
+        guard model.nextOperationLabel=="Sincronizzazione in attesa di connessioni" else{
+            throw LiteError.blocked("Incorrect coordinated connection wait label")
+        }
+        model.settings.coordinatedCycle=nil
+        print("LITE_COORDINATED_NATIVE_LABELS audit=true awaiting_connections=true")
         model.busy=true
         model.operationStarted=Date().addingTimeInterval(-92)
         model.progress=LiteProgress(phase:"Trasferimento file",path:"Foto_caricate/Samsung_A57/Display.psd",completed:34,total:50,bytes:2281600000,seconds:92)
