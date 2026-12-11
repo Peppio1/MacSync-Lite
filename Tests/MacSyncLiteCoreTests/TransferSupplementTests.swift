@@ -1588,8 +1588,7 @@ final class TransferSupplementTests:XCTestCase {
             var elapsed=0.0
             try lab(root){l in
                 for name in names {try write(payload,name,under:l.source)}
-                let e=try engine(l,.rclone(helper))
-                e.experimentalSMBBatches=grouped
+                let e=try MirrorEngine(stateDirectory:l.state,transfer:.rclone(helper),minimumStableAge:0,enableRcloneBatches:grouped)
                 _=try e.verifyArchive([l.pair])
                 var sides:[MirrorEngine.ScanSide]=[]
                 var observedBatch=false
@@ -1663,8 +1662,7 @@ final class TransferSupplementTests:XCTestCase {
             var elapsed=0.0
             try lab{l in
                 for name in names {try write(payload,name,under:l.source)}
-                let e=try engine(l,.rclone(helper))
-                e.experimentalLocalBatches=grouped
+                let e=try MirrorEngine(stateDirectory:l.state,transfer:.rclone(helper),minimumStableAge:0,enableRcloneBatches:grouped)
                 _=try e.verifyArchive([l.pair])
                 try localFixtureBudget(l)
                 var sides:[MirrorEngine.ScanSide]=[]
