@@ -13,17 +13,19 @@ public final class MirrorEngine {
     private let expectedDestinations:[String:DirectoryBinding]
     private let operation=NSLock()
     private let bootSession=MutationIntent.currentBootSession()
-    // Internal test gate: do not activate for installed applications until
-    // real SMB, partial-failure and end-to-end throughput tests pass.
+    // The app explicitly enables the validated Rclone batch path.
+    // Tests and independent callers can still select the individual path.
     var experimentalSMBBatches=false
     var experimentalLocalBatches=false
-    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:]) throws {
+    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:],enableRcloneBatches:Bool=false) throws {
         state=stateDirectory.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         guard try !VolumeFingerprint.read(at:state).isNetworkVolume else { throw LiteError.blocked("Il database deve risiedere su disco locale") }
         lock=try ExclusiveArchiveLock(url:state.appendingPathComponent("lite.lock"))
         db=try SnapshotDatabase(state.appendingPathComponent("snapshot.sqlite3"))
         self.transfer=transfer;age=max(0,minimumStableAge);self.expectedDestinations=expectedDestinations
+        experimentalSMBBatches=enableRcloneBatches
+        experimentalLocalBatches=enableRcloneBatches
     }
     private func acquire() throws {
         guard operation.try() else { throw LiteError.blocked("Operazione già in corso") }
