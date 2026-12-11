@@ -16,6 +16,7 @@ public final class MirrorEngine {
     // Internal test gate: do not activate for installed applications until
     // real SMB, partial-failure and end-to-end throughput tests pass.
     var experimentalSMBBatches=false
+    var experimentalLocalBatches=false
     public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:]) throws {
         state=stateDirectory.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -1051,7 +1052,16 @@ public final class MirrorEngine {
                     } catch {try handle(error,plan:&plan,path:path);if plan.target[path]==nil{failedDirectories.insert(path)}}
                 }
                 var consumedBatchPaths=Set<String>()
-                let batchEngine=experimentalSMBBatches ? smbTransfer(plan.pair):nil
+                let localBatch=experimentalLocalBatches && !plan.pair.binding.target.volume.isNetworkVolume
+                let batchEngine:StageTransferEngine?
+                if localBatch {
+                    switch transfer {
+                    case .rclone(let executable),.rcloneDirect(let executable):batchEngine = .rcloneDirect(executable)
+                    case .native:batchEngine=nil
+                    }
+                } else {
+                    batchEngine=experimentalSMBBatches ? smbTransfer(plan.pair):nil
+                }
                 for (offset,path) in plan.copies.enumerated() {
                     if consumedBatchPaths.contains(path){continue}
                     if let batchEngine,!blockedPairs.contains(plan.config.id),
@@ -1075,6 +1085,16 @@ public final class MirrorEngine {
                             average.begin(at:ProcessInfo.processInfo.systemUptime)
                             let label=plan.pair.source.lastPathComponent+"/lotto "+String(records.count)+" file"
                             report("Trasferimento lotto",label,force:true)
+                            // Local transfers use an exclusive private workspace;
+                            // SMB continues to transfer directly to the bound root.
+                            // The only pre-journal mutation is empty technical
+                            // directory creation, never a mirrored path.
+                            let workspace:LocalBatchWorkspace?
+                            if localBatch {
+                                let owned=try LocalBatchWorkspace.create(pair:plan.pair,check:{try self.check(plan.pair,cancelled)})
+                                workspace=owned
+                                for i in records.indices {records[i].localWorkspace=owned.proof}
+                            } else {workspace=nil}
                             // Persist all intents and the complete capacity debit
                             // before launching any subprocess. Never fall back
                             // to individual copies once a batch is journaled.
@@ -1083,8 +1103,13 @@ public final class MirrorEngine {
                             var transferError:Error?
                             do {
                                 _=try BatchPreflight.validate(records,pair:plan.pair,snapshot:plan.target,check:{try self.check(plan.pair,cancelled)})
-                                try batchEngine.copyNewBatch(manifest,sourceRoot:plan.pair.source,destinationRoot:plan.pair.target,
-                                    shouldContinue:{!cancelled() && (try? self.check(plan.pair,cancelled)) != nil},
+                                if let workspace {try workspace.verify(check:{try self.check(plan.pair,cancelled)})}
+                                try batchEngine.copyNewBatch(manifest,sourceRoot:plan.pair.source,destinationRoot:workspace?.url ?? plan.pair.target,
+                                    shouldContinue:{
+                                        guard !cancelled(),(try? self.check(plan.pair,cancelled)) != nil else{return false}
+                                        if let workspace{return (try? workspace.verify(check:{try self.check(plan.pair,cancelled)})) != nil}
+                                        return true
+                                    },
                                     diagnostic:observeDiagnostic,progress:{ sample,_ in
                                         average.sample(sample,limit:manifest.totalBytes)
                                         report("Trasferimento lotto",label)
@@ -1095,8 +1120,19 @@ public final class MirrorEngine {
                             // is required before any reconciliation.
                             try db.markBatchQuiescent(plan.config.id)
                             try check(plan.pair,cancelled)
+                            // Capture only known temporary ancestors after the
+                            // worker exits. Failure to capture never authorizes
+                            // deletion; reconciliation still verifies each file.
+                            let captured=workspace.flatMap{try? $0.captureDirectories(manifest,check:{try self.check(plan.pair,cancelled)})}
                             let outcome=try BatchRecovery.reconcile(db:db,config:plan.config,pair:plan.pair,currentBoot:bootSession,
                                 cycle:cycle,cancelled:cancelled,check:{try self.check(plan.pair,cancelled)})
+                            if let workspace,let captured,outcome.unresolved.isEmpty {
+                                // Nonempty workspaces (partial/foreign files)
+                                // stay intact. Cleanup cannot change file results.
+                                if (try? workspace.pruneEmptyDirectories(captured,check:{try self.check(plan.pair,cancelled)})) != true {
+                                    try db.log(plan.config.id,"lotto-temporanei","Area temporanea conservata: elementi non rimossi")
+                                }
+                            }
                             for record in records {
                                 consumedBatchPaths.insert(record.path);completed+=1
                                 if let entry=outcome.confirmed[record.path] {
