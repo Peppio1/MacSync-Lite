@@ -11,6 +11,36 @@ struct LocalBatchWorkspace {
     let scratchStamp:FileStamp
     private let pair:BoundPair
 
+    /// Persisted inside each member of the local batch journal. No absolute
+    /// workspace path is accepted from disk; reconstruct beneath the bound root.
+    struct Proof:Codable,Equatable {
+        let name:String
+        let stamp:FileStamp
+        let scratchStamp:FileStamp
+        let binding:PairBinding
+
+        func valid(for binding:PairBinding)->Bool {
+            UUID(uuidString:name)?.uuidString==name &&
+            self.binding==binding && !binding.target.volume.isNetworkVolume &&
+            stamp.kind == .directory && scratchStamp.kind == .directory
+        }
+    }
+
+    var proof:Proof {
+        Proof(name:url.lastPathComponent,stamp:stamp,scratchStamp:scratchStamp,binding:pair.binding)
+    }
+
+    /// Requires a quiescent journal (or a proved different boot) at the call
+    /// site. Restoring identity does not authorize removal of any file.
+    static func restore(_ proof:Proof,pair:BoundPair,check:()throws->Void)throws->Self {
+        guard proof.valid(for:pair.binding) else{throw MountedCopyError.invalidMapping}
+        let scratch=pair.target.appendingPathComponent(LiteScanner.staging,isDirectory:true)
+        let result=Self(url:scratch.appendingPathComponent(proof.name,isDirectory:true),
+                        stamp:proof.stamp,scratchStamp:proof.scratchStamp,pair:pair)
+        try result.verify(check:check)
+        return result
+    }
+
     static func create(pair:BoundPair,check:()throws->Void)throws->Self {
         guard !pair.binding.target.volume.isNetworkVolume else{throw MountedCopyError.invalidMapping}
         try check();try pair.verify()
