@@ -124,6 +124,26 @@ jobs:
           MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
           grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
           grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
+      - name: Validate direct upgrade from exact released v0.1.4 core
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-014.XXXXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          old="$work/released"
+          git init --quiet "$old"
+          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
+          git -C "$old" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$old" rev-parse HEAD)" = 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
+          # Reuse the same source and assertions on the exact v0.1.4 tag.
+          # Marker names are historical identifiers; the checkout is pinned above.
+          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
+          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
+          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
+          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
+          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
+          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
       - name: Validate physical SMB unmount and remount separately
         # Run last: a failed mount must not turn later SMB tests into APFS
         # tests. A successful remount and original binding are still mandatory.
