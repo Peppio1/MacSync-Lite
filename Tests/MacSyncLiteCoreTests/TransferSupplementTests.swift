@@ -1421,6 +1421,7 @@ final class TransferSupplementTests:XCTestCase {
             try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:wrapper.path)
             let url=l.state.appendingPathComponent("snapshot.sqlite3")
             var stamp:FileStamp?
+            var interruptedWorkspace:URL?
             do {
                 let e=try engine(l,.rclone(wrapper))
                 e.experimentalLocalBatches=true
@@ -1436,10 +1437,16 @@ final class TransferSupplementTests:XCTestCase {
                 let proof=try XCTUnwrap(pending.first?.localWorkspace)
                 XCTAssertTrue(pending.allSatisfy{$0.localWorkspace==proof})
                 let owned=try LocalBatchWorkspace.restore(proof,pair:BoundPair(l.pair),check:{})
+                interruptedWorkspace=owned.url
                 stamp=try FileStamp(rawStat(owned.url.appendingPathComponent(names[0])))
                 for path in names {XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(path).path))}
                 for path in names.dropFirst(){XCTAssertFalse(fm.fileExists(atPath:owned.url.appendingPathComponent(path).path))}
             }
+            // A different, unjournaled workspace must not be swept or
+            // inspected during recovery of the interrupted batch.
+            let unrelated=try LocalBatchWorkspace.create(pair:BoundPair(l.pair),check:{})
+            let sentinel=unrelated.url.appendingPathComponent("unverified.jpg")
+            try Data([9,8,7]).write(to:sentinel)
             let e=try engine(l,.rclone(helper))
             e.experimentalLocalBatches=true
             let next=try sync(e,[l.pair])
@@ -1448,7 +1455,11 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertTrue(try FileStamp(rawStat(l.target.appendingPathComponent(names[0]))).sameObject(XCTUnwrap(stamp)))
             for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
             XCTAssertFalse(try SnapshotDatabase(url).hasActiveBatch())
+            XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(interruptedWorkspace).path))
+            XCTAssertEqual(try Data(contentsOf:sentinel),Data([9,8,7]))
             XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            XCTAssertEqual(try Data(contentsOf:sentinel),Data([9,8,7]))
+            print("LITE_V015_BATCH_LOCAL_RECOVERY_CLEANUP empty_workspace_removed=true unrelated_preserved=true")
             print("LITE_V015_BATCH_CANCEL_LOCAL partial_real_copy=true stopped_worker=true journal_preserved=true exclusive_recovery=true resume_without_recopy=true")
         }
     }
