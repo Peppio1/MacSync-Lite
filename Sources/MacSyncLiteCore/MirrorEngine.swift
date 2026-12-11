@@ -13,20 +13,27 @@ public final class MirrorEngine {
     private let expectedDestinations:[String:DirectoryBinding]
     private let operation=NSLock()
     private let bootSession=MutationIntent.currentBootSession()
-    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:]) throws {
+    // The app explicitly enables the validated Rclone batch path.
+    // Tests and independent callers can still select the individual path.
+    var experimentalSMBBatches=false
+    var experimentalLocalBatches=false
+    public init(stateDirectory:URL, transfer:StageTransferEngine = .applicationDefault(), minimumStableAge:TimeInterval=2,expectedDestinations:[String:DirectoryBinding]=[:],enableRcloneBatches:Bool=false) throws {
         state=stateDirectory.standardizedFileURL.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         guard try !VolumeFingerprint.read(at:state).isNetworkVolume else { throw LiteError.blocked("Il database deve risiedere su disco locale") }
         lock=try ExclusiveArchiveLock(url:state.appendingPathComponent("lite.lock"))
         db=try SnapshotDatabase(state.appendingPathComponent("snapshot.sqlite3"))
         self.transfer=transfer;age=max(0,minimumStableAge);self.expectedDestinations=expectedDestinations
+        experimentalSMBBatches=enableRcloneBatches
+        experimentalLocalBatches=enableRcloneBatches
     }
     private func acquire() throws {
         guard operation.try() else { throw LiteError.blocked("Operazione già in corso") }
         do { try lock.verifyHeld(at:state.appendingPathComponent("lite.lock")) }
         catch { operation.unlock();throw error }
     }
-    private func requireQuiescent()throws{
+    private func requireQuiescent(allowBatchRecovery:Bool=false)throws{
+        if !allowBatchRecovery,try db.hasActiveBatch(){throw LiteError.blocked("Lotto interrotto ancora da riconciliare mediante sincronizzazione")}
         guard try db.pending().allSatisfy({$0.safeToInspect(currentBoot:bootSession)}) else {
             throw LiteError.blocked("Trasferimento interrotto da arresto anomalo: riavviare il Mac per garantire la terminazione di Rclone prima di riprendere")
         }
@@ -815,7 +822,7 @@ public final class MirrorEngine {
     /// only source scans and exact checks on parents/paths being mutated.
     public func synchronize(_ configuration:[MirrorPair],mirrorEnabled:Bool,rectifyNames:Bool=true,protection:LiteMirrorProtection=LiteMirrorProtection(),continueOnError:Bool=false,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in},cycle:UUID?=nil,retainedCycles:[UUID]?=nil)throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        try requireQuiescent()
+        try requireQuiescent(allowBatchRecovery:true)
         if let retainedCycles,let cycle {try db.pruneEvents(keeping:retainedCycles+[cycle])}
         var result=MirrorResult()
         var plans:[Plan]=[]
@@ -851,6 +858,17 @@ public final class MirrorEngine {
                     if pair.binding.target.volume.fileSystem.lowercased()=="smbfs",smbTransfer(pair)==nil {
                         throw LiteError.blocked("Le destinazioni SMB richiedono Rclone diretto; trasferimento nativo non consentito")
                     }
+                    if try !db.batch(config.id).isEmpty {
+                        onProgress(LiteProgress(phase:"Recupero lotto interrotto",path:pair.target.lastPathComponent))
+                        let recovered=try BatchRecovery.reconcile(db:db,config:config,pair:pair,currentBoot:bootSession,
+                            cycle:cycle,cancelled:cancelled,check:{try self.check(pair,cancelled)})
+                        result.copied+=recovered.confirmed.count
+                        result.newFiles+=recovered.confirmed.count
+                        result.recoveredOperations+=recovered.confirmed.count
+                        guard recovered.unresolved.isEmpty else{
+                            throw LiteError.blocked("Lotto con file non riconciliati: risolvere i conflitti prima di riprendere questa coppia")
+                        }
+                    }
                     let held:Set<String>
                     if continueOnError {
                         held=try recoverForContinuation(config,pair,cancelled:cancelled,onProgress:onProgress,cycle:cycle,result:&result)
@@ -868,6 +886,12 @@ public final class MirrorEngine {
                     allPlansComplete=false;result.errors+=1
                     if let cycle{try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"Coppia sospesa: "+error.localizedDescription))}
                 }
+            }
+            // An outstanding batch for an unavailable or unconfigured pair
+            // must not authorize deletions elsewhere, even with continuation.
+            if try db.hasActiveBatch(){
+                guard continueOnError else{throw LiteError.blocked("Lotto pendente su coppia non riconciliata")}
+                allPlansComplete=false
             }
             // Simulate the real execution order before any server mutation.
             // No deletion credit: copies always precede mirror deletions.
@@ -1029,7 +1053,105 @@ public final class MirrorEngine {
                     result.createdDirectories+=1;result.destinationEntries+=1;completed+=1
                     } catch {try handle(error,plan:&plan,path:path);if plan.target[path]==nil{failedDirectories.insert(path)}}
                 }
-                for path in plan.copies {
+                var consumedBatchPaths=Set<String>()
+                let localBatch=experimentalLocalBatches && !plan.pair.binding.target.volume.isNetworkVolume
+                let batchEngine:StageTransferEngine?
+                if localBatch {
+                    switch transfer {
+                    case .rclone(let executable),.rcloneDirect(let executable):batchEngine = .rcloneDirect(executable)
+                    case .native:batchEngine=nil
+                    }
+                } else {
+                    batchEngine=experimentalSMBBatches ? smbTransfer(plan.pair):nil
+                }
+                for (offset,path) in plan.copies.enumerated() {
+                    if consumedBatchPaths.contains(path){continue}
+                    if let batchEngine,!blockedPairs.contains(plan.config.id),
+                       plan.heldPaths.isEmpty,try db.deferred(plan.config.id).isEmpty {
+                        var records:[MutationIntent]=[]
+                        var size:Int64=0
+                        for candidate in plan.copies.dropFirst(offset).prefix(RcloneNewFileBatch.maximumFiles) {
+                            guard !dependent(candidate),plan.target[candidate]==nil,
+                                  exact(plan.sourcePath(candidate),candidate),
+                                  let stamp=plan.source[candidate],stamp.kind == .file,
+                                  stamp.size>=0,stamp.size<=RcloneNewFileBatch.maximumBytes-size else{break}
+                            records.append(intent(plan,candidate,.copy));size+=stamp.size
+                        }
+                        // A failed read-only preflight falls back to the existing
+                        // single-file path; no batch intent or mutation exists yet.
+                        if records.count>=2,
+                           let manifest=try? BatchPreflight.validate(records,pair:plan.pair,snapshot:plan.target,check:{try self.check(plan.pair,cancelled)}) {
+                            diagnostics.removeAll(keepingCapacity:true)
+                            phase="trasferimento lotto"
+                            activePath=path;activeSource=plan.pair.source.path;activeTarget=plan.pair.target.path
+                            average.begin(at:ProcessInfo.processInfo.systemUptime)
+                            let label=plan.pair.source.lastPathComponent+"/lotto "+String(records.count)+" file"
+                            report("Trasferimento lotto",label,force:true)
+                            // Local transfers use an exclusive private workspace;
+                            // SMB continues to transfer directly to the bound root.
+                            // The only pre-journal mutation is empty technical
+                            // directory creation, never a mirrored path.
+                            let workspace:LocalBatchWorkspace?
+                            if localBatch {
+                                let owned=try LocalBatchWorkspace.create(pair:plan.pair,check:{try self.check(plan.pair,cancelled)})
+                                workspace=owned
+                                for i in records.indices {records[i].localWorkspace=owned.proof}
+                            } else {workspace=nil}
+                            // Persist all intents and the complete capacity debit
+                            // before launching any subprocess. Never fall back
+                            // to individual copies once a batch is journaled.
+                            try db.beginNewFileBatch(records)
+                            capacities=try db.capacities()
+                            var transferError:Error?
+                            do {
+                                _=try BatchPreflight.validate(records,pair:plan.pair,snapshot:plan.target,check:{try self.check(plan.pair,cancelled)})
+                                if let workspace {try workspace.verify(check:{try self.check(plan.pair,cancelled)})}
+                                try batchEngine.copyNewBatch(manifest,sourceRoot:plan.pair.source,destinationRoot:workspace?.url ?? plan.pair.target,
+                                    shouldContinue:{
+                                        guard !cancelled(),(try? self.check(plan.pair,cancelled)) != nil else{return false}
+                                        if let workspace{return (try? workspace.verify(check:{try self.check(plan.pair,cancelled)})) != nil}
+                                        return true
+                                    },
+                                    diagnostic:observeDiagnostic,progress:{ sample,_ in
+                                        average.sample(sample,limit:manifest.totalBytes)
+                                        report("Trasferimento lotto",label)
+                                    })
+                            } catch {transferError=error}
+                            // copyNewBatch returns only once its child has stopped.
+                            // If the process crashes before this point, boot proof
+                            // is required before any reconciliation.
+                            try db.markBatchQuiescent(plan.config.id)
+                            try check(plan.pair,cancelled)
+                            // BatchRecovery owns both exclusive publication and
+                            // empty-only workspace cleanup, including restart.
+                            let outcome=try BatchRecovery.reconcile(db:db,config:plan.config,pair:plan.pair,currentBoot:bootSession,
+                                cycle:cycle,cancelled:cancelled,check:{try self.check(plan.pair,cancelled)})
+                            for record in records {
+                                consumedBatchPaths.insert(record.path);completed+=1
+                                if let entry=outcome.confirmed[record.path] {
+                                    plan.target[record.path]=entry
+                                    result.newFiles+=1;result.copied+=1;result.destinationEntries+=1
+                                    bytes+=max(0,entry.target.size);average.finishFile(entry.target.size)
+                                } else {
+                                    plan.incompleteCopies.insert(record.path);result.errors+=1
+                                    if let detail=event(.error,plan,record.path,message:details("Lotto: esito non confermato; file non ricopiato in questo ciclo")){try db.appendEvent(detail)}
+                                }
+                            }
+                            average.failFile()
+                            if !outcome.unresolved.isEmpty {blockedPairs.insert(plan.config.id)}
+                            if let transferError {
+                                if !continueOnError{throw transferError}
+                                if outcome.absent.isEmpty && outcome.unresolved.isEmpty {result.errors+=1}
+                                if let detail=event(.error,plan,path,message:details(transferError.localizedDescription)){try db.appendEvent(detail)}
+                            }
+                            if !continueOnError && (!outcome.absent.isEmpty || !outcome.unresolved.isEmpty){
+                                throw LiteError.blocked("Lotto non completato: riprendere la sincronizzazione")
+                            }
+                            try db.log(plan.config.id,"lotto-rclone","file="+String(records.count)+" confermati="+String(outcome.confirmed.count))
+                            report("Trasferimento lotto",label,force:true)
+                            continue
+                        }
+                    }
                     if blockedPairs.contains(plan.config.id) || dependent(path){plan.incompleteCopies.insert(path);try skipped(plan,path,"Trasferimento dipendente da operazione non completata");continue}
                     do {
                     diagnostics.removeAll(keepingCapacity:true)

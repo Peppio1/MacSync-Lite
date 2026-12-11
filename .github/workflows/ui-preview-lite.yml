@@ -1,7 +1,7 @@
 name: MacSync-Lite native UI capture
 on:
   push:
-    branches: [main]
+    branches: [main, v015-rclone-batch]
     paths:
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
@@ -47,6 +47,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/MacSyncLite" 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
           grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
+          grep -F 'LITE_COORDINATED_NATIVE_LABELS audit=true awaiting_connections=true' "$RUNNER_TEMP/lite-ui.log"
           git restore -- Sources/MacSyncLite/LiteApp.swift
           git diff --exit-code
           for name in 01-panoramica-chiaro 02-registro-chiaro 03-impostazioni-chiaro 04-panoramica-sincronizzazione 05-panoramica-scansione 06-conferma-scansione; do

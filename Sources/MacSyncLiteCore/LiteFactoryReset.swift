@@ -13,6 +13,7 @@ public enum LiteFactoryReset {
         let path=directory.appendingPathComponent("snapshot.sqlite3")
         if FileManager.default.fileExists(atPath:path.path) {
             let db=try SnapshotDatabase(path)
+            guard try !db.hasActiveBatch() else{throw LiteError.blocked("Lotto interrotto ancora da riconciliare")}
             let boot=MutationIntent.currentBootSession()
             guard try db.pending().allSatisfy({$0.safeToInspect(currentBoot:boot)}) else{
                 throw LiteError.blocked("Riavviare il Mac prima dell'azzeramento: un processo di trasferimento potrebbe essere ancora attivo")

@@ -14,6 +14,9 @@ struct MutationIntent:Codable,Equatable {
     let bootSession:String?
     var quiescent:Bool=false
     var originalSourcePath:String?=nil
+    // Optional only for local new-file batches. Old single-file journal
+    // payloads decode unchanged; the existing batch guard blocks older apps.
+    var localWorkspace:LocalBatchWorkspace.Proof?=nil
 
     static func currentBootSession()->String? {
         // A different, kernel-provided boot UUID proves no old subprocess can

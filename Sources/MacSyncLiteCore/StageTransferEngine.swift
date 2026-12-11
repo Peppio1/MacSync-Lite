@@ -59,6 +59,47 @@ public enum StageTransferEngine {
         }
     }
 
+    /// Experimental transport only. Do not call from MirrorEngine until all
+    /// individual mutation intents are durable and recovery is implemented.
+    /// No overwrites, deletes, traversal of unrelated files or native fallback.
+    func copyNewBatch(_ batch: RcloneNewFileBatch, sourceRoot: URL, destinationRoot: URL,
+                      shouldContinue: () -> Bool, diagnostic: (SyncLogLevel,String) -> Void = { _,_ in },
+                      launched: () -> Void = {}, progress: (Int64, Double) -> Void) throws {
+        guard case .rcloneDirect(let executable) = self else { throw MountedCopyError.invalidMapping }
+        guard shouldContinue() else { throw SeedVerificationError.cancelled }
+        // MirrorEngine supplies the canonical, bound roots. Never replace
+        // their paths with a newly resolved symlink destination. A path
+        // substitution after preflight must not redirect this manifest to
+        // another directory. The caller still verifies identities throughout
+        // the subprocess lifetime; this is not an atomic filesystem lock.
+        let source = sourceRoot.standardizedFileURL
+        let destination = destinationRoot.standardizedFileURL
+        guard source.isFileURL, destination.isFileURL,
+              source.path != "/", destination.path != "/",
+              exact(source.path,source.resolvingSymlinksInPath().standardizedFileURL.path),
+              exact(destination.path,destination.resolvingSymlinksInPath().standardizedFileURL.path),
+              !overlaps(source.path,destination.path) else {
+            throw MountedCopyError.invalidMapping
+        }
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("MacSyncLite-batch-"+UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:work,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        let list = work.appendingPathComponent("files.txt")
+        defer {
+            try? fm.removeItem(at:list)
+            _ = work.path.withCString { Darwin.rmdir($0) }
+        }
+        try batch.rawList.write(to:list,options:.withoutOverwriting)
+        try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:list.path)
+        let args = ["copy","--config","/dev/null","--files-from-raw",list.path,
+                    "--no-traverse","--ignore-times","--immutable","--transfers","1","--checkers","1",
+                    "--retries","1","--low-level-retries","1","--multi-thread-streams","0",
+                    "--local-no-clone","--buffer-size","16Mi","--use-json-log","--stats","1s",
+                    "--stats-log-level","INFO","--log-level","INFO","--",source.path,destination.path]
+        try Self.run(executable:executable,arguments:args,shouldContinue:shouldContinue,
+                     diagnostic:diagnostic,launched:launched,progress:progress)
+    }
+
     static func directArguments(source: URL, destination: URL, newFile: Bool) -> [String] {
         var args = ["copyto","--config","/dev/null","--no-traverse","--ignore-times",
                     "--retries","1","--low-level-retries","1","--multi-thread-streams","0",

@@ -35,6 +35,13 @@ jobs:
           set -o pipefail
           swift test 2>&1 | tee "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_SNAPSHOT_PERSISTENCE full_destination_scans=1 sync_destination_scans=0' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_V015_BATCH_SYNC_RECOVERY no_destination_scan=true no_recopy=true missing_replanned=true worker_blocked=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_V015_BATCH_ALIAS_CACHE reused=true own_writes=true external_invalidated=true conflict_rejected=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_V015_BATCH_ROOTS symlink_rejected=true no_launch=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_V015_BATCH_LOCAL_RECOVERY durable_identity=true unknown_worker_blocked=true staged_salvaged=true corrupt_preserved=true missing_replanned=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_V015_BATCH_LOCAL_RECOVERY_LAST_MEMBER verified=true empty_workspace_removed=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_COORDINATED_CALENDAR same_day=true durable=true failure_blocked=true no_duplicate=true midnight=true' "$RUNNER_TEMP/lite-local.log"
+          grep -F 'LITE_COORDINATED_DISPATCH actual_policy=true earlier_later_equal=true offline_wait=true incomplete_independent=true no_duplicate=true' "$RUNNER_TEMP/lite-local.log"
   smb:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-15
@@ -77,9 +84,8 @@ jobs:
       - name: Validate actual SMB transfers and persistent snapshot
         run: |
           set -o pipefail
-          swift test --filter 'SnapshotMirrorTests/testActualSMB|TransferSupplementTests' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
+          swift test --filter 'SnapshotMirrorTests/testActualSMBAndRclonePersistentDelta|TransferSupplementTests' 2>&1 | tee "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_SMB_REAL passed=true' "$RUNNER_TEMP/lite-smb.log"
-          grep -F 'LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_TARGETED_RECOVERY_SMB published_verified=true no_recopy=true no_destination_scan=true divergence_blocked=true capacity_preserved=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_TARGETED_RECOVERY_LOCAL directory=true deletion=true unknown_process_blocked=true boot_identity=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_CAPACITY_POLICY reserve_15=true peak_copy=true shared_volume=true persistent=true source_scan_unchanged=true' "$RUNNER_TEMP/lite-smb.log"
@@ -90,10 +96,21 @@ jobs:
           grep -F 'LITE_V013_INDEPENDENT_DELETE unrelated_deleted=true potential_move_preserved=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_METADATA_MOVE bidirectional=true unknown_preserved=true ignored_metadata=true average=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_LOCAL_RCLONE metadata_move=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_LOCAL_PUBLICATION rclone_staging=true exclusive=true conflict_preserved=true journal_cleared=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_LOCAL_WORKSPACE owned=true empty_only=true unknown_preserved=true no_recursive_delete=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CANCEL_LOCAL partial_real_copy=true stopped_worker=true journal_preserved=true exclusive_recovery=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_LOCAL_RECOVERY_CLEANUP empty_workspace_removed=true unrelated_preserved=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_COORDINATED_SCAN_ORDER destination=true source_before_copy=true no_duplicate_scan=true rclone=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_E2E_LOCAL files=24' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_TIMING scope=local' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_TIMING scope=smb' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_BATCH_EXPERIMENT scope=local' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V014_BATCH_EXPERIMENT scope=smb' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_MIRROR_SMB actual=true journal_cleared=true history=true no_destination_scan=true no_recopy=true update_individual=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CONFLICT_SMB independent=true conflict_preserved=true old_mirror_preserved=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CANCEL_SMB partial_real_copy=true stopped_worker=true journal_preserved=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_CROSS_PAIR_SMB old_mirror_preserved=true independent_copy=true conflict_preserved=true copy_before_delete=true no_recopy=true' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V015_BATCH_E2E_SMB files=24' "$RUNNER_TEMP/lite-smb.log"
       - name: Validate direct upgrade from exact released v0.1.3 core
         run: |
           set -euo pipefail
@@ -112,6 +129,33 @@ jobs:
           MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
           grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
           grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
+      - name: Validate direct upgrade from exact released v0.1.4 core
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-014.XXXXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          old="$work/released"
+          git init --quiet "$old"
+          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
+          git -C "$old" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$old" rev-parse HEAD)" = 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
+          # Reuse the same source and assertions on the exact v0.1.4 tag.
+          # Marker names are historical identifiers; the checkout is pinned above.
+          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
+          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
+          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
+          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
+          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
+          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
+      - name: Validate physical SMB unmount and remount separately
+        # Run last: a failed mount must not turn later SMB tests into APFS
+        # tests. A successful remount and original binding are still mandatory.
+        run: |
+          set -euo pipefail
+          swift test --filter 'SnapshotMirrorTests/testActualSMBRemountPreservesSnapshot' 2>&1 | tee "$RUNNER_TEMP/lite-remount.log"
+          grep -F 'LITE_SMB_REMOUNT offline_preserved=true resumed=true destination_rescan=false' "$RUNNER_TEMP/lite-remount.log"
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:

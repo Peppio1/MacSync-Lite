@@ -9,6 +9,29 @@ struct SavedPair {
 }
 final class SnapshotDatabase {
     private var db:OpaquePointer?
+    private var batchSchemaAvailable=false
+    // Connection-local index, derived from a fully decoded snapshot.
+    // Other SQLite connections invalidate it through PRAGMA data_version.
+    private final class BatchAliasIndex {
+        var canonical=Set<String>()
+        var folded:[String:Int]=[:]
+        func insert(_ path:String)->Bool {
+            guard canonical.insert(path).inserted else{return false}
+            folded[WindowsPathSafety.comparisonFold(path),default:0]+=1
+            return true
+        }
+        func remove(_ path:String)->Bool {
+            guard canonical.remove(path) != nil else{return false}
+            let key=WindowsPathSafety.comparisonFold(path)
+            guard let count=folded[key],count>0 else{return false}
+            if count==1{folded.removeValue(forKey:key)}
+            else{folded[key]=count-1}
+            return true
+        }
+    }
+    private var batchAliases:[UUID:BatchAliasIndex]=[:]
+    private var batchAliasVersion:Int64?
+    private(set) var batchAliasIndexBuilds=0
     private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
     init(_ url:URL,readOnly:Bool=false) throws {
         var handle:OpaquePointer?
@@ -19,7 +42,15 @@ final class SnapshotDatabase {
         }
         db=handle
         do {
-            if readOnly {try exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON;");return}
+            if readOnly {
+                try exec("PRAGMA busy_timeout=1000; PRAGMA query_only=ON;")
+                batchSchemaAvailable=try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lite_batch'"){s in
+                    let rc=sqlite3_step(s)
+                    guard rc==SQLITE_ROW || rc==SQLITE_DONE else{throw failure()}
+                    return rc==SQLITE_ROW
+                }
+                return
+            }
             try exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             try exec("""
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
@@ -27,10 +58,12 @@ final class SnapshotDatabase {
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_deferred(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,payload BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_pending(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE,payload BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_batch(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE,payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_capacity(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_event(id INTEGER PRIMARY KEY,cycle TEXT NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS lite_event_cycle_kind ON lite_event(cycle,kind,id);
                 """)
+            batchSchemaAvailable=true
         } catch { sqlite3_close(handle);db=nil;throw error }
     }
     deinit { if let db { sqlite3_close(db) } }
@@ -60,7 +93,7 @@ final class SnapshotDatabase {
     private func transaction(_ work:()throws->Void)throws {
         try exec("BEGIN IMMEDIATE")
         do { try work();try exec("COMMIT") }
-        catch { try? exec("ROLLBACK");throw error }
+        catch { try? exec("ROLLBACK");batchAliases.removeAll();batchAliasVersion=nil;throw error }
     }
     func binding(_ id:UUID)throws->PairBinding? {
         try statement("SELECT binding FROM lite_pair WHERE id=?"){s in
@@ -74,6 +107,7 @@ final class SnapshotDatabase {
     func rebind(_ changes:[(UUID,PairBinding,PairBinding)])throws {
         try transaction {
             for (id,old,new) in changes {
+                try requireNoBatch(id)
                 guard try binding(id)==old else{throw LiteError.blocked("Snapshot modificato durante il rimontaggio")}
                 try statement("UPDATE lite_pair SET binding=? WHERE id=?"){s in
                     try bind(JSONEncoder().encode(new),1,s);try bind(id.uuidString,2,s);try done(s)
@@ -107,6 +141,26 @@ final class SnapshotDatabase {
         let ids=cycles.map{"'"+$0.uuidString+"'"}.joined(separator:",")
         try exec(ids.isEmpty ? "DELETE FROM lite_event":"DELETE FROM lite_event WHERE cycle NOT IN ("+ids+")")
     }
+    /// Indexed lookups for batch acknowledgments and ancestor verification.
+    /// No decoding of the complete archive for an individual file.
+    func isDirty(_ id:UUID)throws->Bool? {
+        try statement("SELECT dirty FROM lite_pair WHERE id=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return sqlite3_column_int(s,0)==1
+        }
+    }
+    func entry(_ id:UUID,path:String)throws->SnapshotEntry? {
+        try statement("SELECT stamp FROM lite_entry WHERE pair=? AND path=?"){s in
+            try bind(id.uuidString,1,s);try bind(path,2,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW else{throw failure()}
+            return try JSONDecoder().decode(SnapshotEntry.self,from:blob(s,0))
+        }
+    }
     func read(_ id:UUID)throws->SavedPair? {
         let header:(PairBinding,Bool,Date)?=try statement("SELECT binding,dirty,verified FROM lite_pair WHERE id=?"){s in
             try bind(id.uuidString,1,s)
@@ -131,7 +185,9 @@ final class SnapshotDatabase {
         return SavedPair(binding:header.0,dirty:header.1,verifiedAt:header.2,entries:entries)
     }
     func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry])throws {
+        batchAliases.removeValue(forKey:id)
         try transaction {
+            try requireNoBatch(id)
             try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(binding),2,s)
                 guard sqlite3_bind_double(s,3,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
@@ -162,14 +218,34 @@ final class SnapshotDatabase {
             try bind(JSONEncoder().encode(values),1,s);try done(s)
         }
     }
+    /// An older executable cannot decode this deliberately incompatible
+    /// legacy-pending payload. It therefore fails closed instead of silently
+    /// clearing the first member and ignoring the rest of an in-flight batch.
+    /// No format change is made to ordinary single-file pending records.
+    private func batchGuard(_ id:UUID)->Data {
+        Data(("MACSYNC-LITE-BATCH-V1:"+id.uuidString).utf8)
+    }
+    private func decodePending(_ id:UUID,_ data:Data)throws->MutationIntent {
+        let rows=try batch(id)
+        if let first=rows.first {
+            guard data==batchGuard(id) else{
+                throw LiteError.blocked("Protezione journal lotto non coerente")
+            }
+            return first
+        }
+        let intent=try JSONDecoder().decode(MutationIntent.self,from:data)
+        guard intent.pair==id else{throw LiteError.blocked("Journal operazione non coerente")}
+        return intent
+    }
     func pending()throws->[MutationIntent] {
-        try statement("SELECT payload FROM lite_pending"){s in
+        try statement("SELECT pair,payload FROM lite_pending"){s in
             var rows:[MutationIntent]=[]
             while true{
                 let rc=sqlite3_step(s)
                 if rc==SQLITE_DONE{return rows}
-                guard rc==SQLITE_ROW else{throw failure()}
-                rows.append(try JSONDecoder().decode(MutationIntent.self,from:blob(s,0)))
+                guard rc==SQLITE_ROW,let raw=sqlite3_column_text(s,0),
+                      let id=UUID(uuidString:String(cString:raw)) else{throw failure()}
+                rows.append(try decodePending(id,blob(s,1)))
             }
         }
     }
@@ -179,18 +255,22 @@ final class SnapshotDatabase {
             let rc=sqlite3_step(s)
             if rc==SQLITE_DONE{return nil}
             guard rc==SQLITE_ROW else{throw failure()}
-            return try JSONDecoder().decode(MutationIntent.self,from:blob(s,0))
+            return try decodePending(id,blob(s,0))
+        }
+    }
+    private func storePendingPayload(_ id:UUID,_ data:Data)throws {
+        try statement("INSERT OR REPLACE INTO lite_pending(pair,payload) VALUES(?,?)"){s in
+            try bind(id.uuidString,1,s);try bind(data,2,s);try done(s)
         }
     }
     private func storePending(_ intent:MutationIntent)throws {
-        try statement("INSERT OR REPLACE INTO lite_pending(pair,payload) VALUES(?,?)"){s in
-            try bind(intent.pair.uuidString,1,s);try bind(JSONEncoder().encode(intent),2,s);try done(s)
-        }
+        try storePendingPayload(intent.pair,JSONEncoder().encode(intent))
     }
     private func clearPending(_ id:UUID)throws{
         try statement("DELETE FROM lite_pending WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
     }
     func markQuiescent(_ id:UUID)throws {
+        try requireNoBatch(id)
         guard var intent=try pending(id) else{return}
         intent.quiescent=true
         try storePending(intent)
@@ -211,6 +291,7 @@ final class SnapshotDatabase {
     /// exact intent and block only related paths; never discard its evidence.
     func deferPending(_ id:UUID)throws {
         try transaction {
+            try requireNoBatch(id)
             guard let intent=try pending(id),intent.quiescent else{throw LiteError.blocked("Processo precedente non confermato come terminato")}
             try statement("INSERT OR REPLACE INTO lite_deferred(pair,path,payload) VALUES(?,?,?)"){s in
                 try bind(id.uuidString,1,s);try bind(intent.path,2,s);try bind(JSONEncoder().encode(intent),3,s);try done(s)
@@ -220,6 +301,7 @@ final class SnapshotDatabase {
     }
     func promoteDeferred(_ intent:MutationIntent)throws {
         try transaction {
+            try requireNoBatch(intent.pair)
             guard intent.quiescent,try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in corso")}
             try statement("DELETE FROM lite_deferred WHERE pair=? AND path=?"){s in
                 try bind(intent.pair.uuidString,1,s);try bind(intent.path,2,s);try done(s)
@@ -228,8 +310,145 @@ final class SnapshotDatabase {
             try storePending(intent);try dirty(intent.pair,true)
         }
     }
+    /// Durable in-flight batch only, not a queue of future sync events.
+    /// The legacy pending row is a fail-closed guard for older binaries;
+    /// the current reader exposes the first member and dirty remains true.
+    func batch(_ id:UUID)throws->[MutationIntent] {
+        guard batchSchemaAvailable else{return []}
+        return try statement("SELECT payload FROM lite_batch WHERE pair=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return []}
+            guard rc==SQLITE_ROW else{throw failure()}
+            let rows=try JSONDecoder().decode([MutationIntent].self,from:blob(s,0))
+            guard !rows.isEmpty,rows.allSatisfy({$0.pair==id}) else{throw LiteError.blocked("Journal lotto non valido")}
+            return rows
+        }
+    }
+    func hasActiveBatch()throws->Bool {
+        guard batchSchemaAvailable else{return false}
+        return try statement("SELECT 1 FROM lite_batch LIMIT 1"){s in
+            let rc=sqlite3_step(s)
+            guard rc==SQLITE_ROW || rc==SQLITE_DONE else{throw failure()}
+            return rc==SQLITE_ROW
+        }
+    }
+    private func requireNoBatch(_ id:UUID)throws {
+        guard try batch(id).isEmpty else{throw LiteError.blocked("Lotto precedente ancora in verifica")}
+    }
+    private func storeBatch(_ id:UUID,_ rows:[MutationIntent])throws {
+        if rows.isEmpty {
+            try statement("DELETE FROM lite_batch WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
+            try clearPending(id)
+            try dirty(id,false)
+        } else {
+            try statement("INSERT OR REPLACE INTO lite_batch(pair,payload) VALUES(?,?)"){s in
+                try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(rows),2,s);try done(s)
+            }
+            try storePendingPayload(id,batchGuard(id))
+            try dirty(id,true)
+        }
+    }
+    /// Reserve capacity and persist ALL intents in a single FULL transaction
+    /// before launching Rclone. No filesystem mutation is performed here.
+    private func batchAliasIndex(_ id:UUID)throws->BatchAliasIndex {
+        let version:Int64=try statement("PRAGMA data_version"){s in
+            guard sqlite3_step(s)==SQLITE_ROW else{throw failure()}
+            return sqlite3_column_int64(s,0)
+        }
+        if batchAliasVersion != version{
+            batchAliases.removeAll()
+            batchAliasVersion=version
+        }
+        if let index=batchAliases[id]{return index}
+        guard let saved=try read(id),!saved.dirty else{
+            throw LiteError.blocked("Snapshot non disponibile per il lotto")
+        }
+        let index=BatchAliasIndex()
+        for path in saved.entries.keys {
+            guard index.insert(path) else{throw LiteError.blocked("Snapshot con nomi Unicode equivalenti")}
+        }
+        batchAliases[id]=index
+        batchAliasIndexBuilds+=1
+        return index
+    }
+    func beginNewFileBatch(_ intents:[MutationIntent])throws {
+        guard let first=intents.first else{throw MountedCopyError.invalidMapping}
+        let id=first.pair
+        let manifest=try RcloneNewFileBatch(intents.map{record in
+            guard record.pair==id,record.kind == .copy,record.previous==nil,
+                  !record.quiescent,record.bootSession==first.bootSession,
+                  record.localWorkspace==first.localWorkspace,
+                  let source=record.source,source.kind == .file,
+                  exact(record.originalSourcePath ?? record.path,record.path) else {
+                throw MountedCopyError.invalidMapping
+            }
+            return .init(path:record.path,size:source.size)
+        })
+        try transaction {
+            try requireNoBatch(id)
+            guard try pending(id)==nil,try deferred(id).isEmpty,
+                  let binding=try self.binding(id),try isDirty(id)==false else {
+                throw LiteError.blocked("Snapshot o operazioni precedenti non riconciliati")
+            }
+            if let workspace=first.localWorkspace {
+                guard workspace.valid(for:binding) else{throw MountedCopyError.invalidMapping}
+            }
+            let index=try batchAliasIndex(id)
+            for item in manifest.items {
+                guard index.folded[WindowsPathSafety.comparisonFold(item.path)]==nil,
+                      try entry(id,path:item.path)==nil else{throw MountedCopyError.destinationConflict}
+            }
+            var budget=try capacities()
+            let volume=binding.target.volume
+            for item in manifest.items {
+                try DestinationCapacity.debit(&budget,key:DestinationCapacity.key(for:volume),network:volume.isNetworkVolume,amount:DestinationCapacity.charge(size:item.size))
+            }
+            try storeBatch(id,intents)
+            try saveCapacities(budget)
+        }
+    }
+    /// Caller may mark stopped only after proving the subprocess has exited.
+    /// Recovery after a crash instead uses the existing kernel boot proof.
+    func markBatchQuiescent(_ id:UUID)throws {
+        try transaction {
+            var rows=try batch(id)
+            guard !rows.isEmpty else{throw LiteError.blocked("Lotto non presente")}
+            for index in rows.indices {rows[index].quiescent=true}
+            try storeBatch(id,rows)
+        }
+    }
+    /// Caller must verify the live object/absence and source identity first.
+    /// A nil entry means verified absence; no capacity credit is issued.
+    func completeBatchMember(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,currentBoot:String?)throws {
+        try transaction {
+            var rows=try batch(id)
+            guard let index=rows.firstIndex(where:{exact($0.path,path)}),
+                  try isDirty(id)==true,
+                  try pending(id)==rows.first,
+                  rows.allSatisfy({$0.safeToInspect(currentBoot:currentBoot)}),
+                  try self.entry(id,path:path)==nil else{throw LiteError.blocked("Esito lotto non riconciliabile")}
+            let intent=rows[index]
+            if let entry {
+                guard let source=intent.source,entry.target.kind == .file,
+                      entry.sourceProof==source,source.metadataMatches(entry.target) else {
+                    throw MountedCopyError.destinationChanging
+                }
+                if let event {
+                    guard event.kind == .new,exact(event.path,path),event.bytes==entry.target.size else{throw LiteError.blocked("Evento lotto incoerente")}
+                }
+                try put(id,path,entry)
+            } else if event != nil {
+                throw LiteError.blocked("Nessuna conferma per file assente")
+            }
+            if let event {try appendEvent(event)}
+            rows.remove(at:index)
+            try storeBatch(id,rows)
+        }
+    }
     func beginMutation(_ intent:MutationIntent,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
+            try requireNoBatch(intent.pair)
             guard try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in verifica")}
             try dirty(intent.pair,true)
             try storePending(intent)
@@ -244,15 +463,28 @@ final class SnapshotDatabase {
         }
     }
     func put(_ id:UUID,_ path:String,_ entry:SnapshotEntry)throws {
+        let index=batchAliases[id]
+        let wasPresent:Bool
+        if index != nil{wasPresent=try self.entry(id,path:path) != nil}
+        else{wasPresent=false}
         try statement("INSERT OR REPLACE INTO lite_entry VALUES(?,?,?)"){s in
             try bind(id.uuidString,1,s);try bind(path,2,s);try bind(JSONEncoder().encode(entry),3,s);try done(s)
+        }
+        if let index,!wasPresent,!index.insert(path){
+            // Exact SQLite keys can be canonically equivalent in Swift.
+            // Do not cache ambiguous state; the next full read fails closed.
+            batchAliases.removeValue(forKey:id)
         }
     }
     func remove(_ id:UUID,_ path:String)throws {
         try statement("DELETE FROM lite_entry WHERE pair=? AND path=?"){s in try bind(id.uuidString,1,s);try bind(path,2,s);try done(s)}
+        if sqlite3_changes(db)>0,let index=batchAliases[id],!index.remove(path){
+            batchAliases.removeValue(forKey:id)
+        }
     }
     func complete(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,capacities:[DestinationCapacity]?=nil)throws {
         try transaction {
+            try requireNoBatch(id)
             if let intent=try pending(id),intent.path != path {throw LiteError.blocked("Percorso di completamento diverso dall'operazione registrata")}
             if let entry { try put(id,path,entry) }
             else { try remove(id,path) }
