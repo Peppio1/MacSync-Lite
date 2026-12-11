@@ -1,6 +1,8 @@
 import Foundation
 
-/// Reconcile a stopped batch without writing to the destination filesystem.
+/// Reconcile a stopped batch. SMB recovery remains read-only. For a local
+/// batch with durable workspace proof, a verified staged file may be
+/// published exclusively into an absent final path.
 /// The caller holds the exclusive archive lock and supplies root/cancellation
 /// verification. Unknown or divergent objects remain journaled, not deleted.
 enum BatchRecovery {
@@ -19,7 +21,8 @@ enum BatchRecovery {
         guard try db.binding(config.id) == pair.binding,
               try db.isDirty(config.id) == true,
               try db.pending(config.id) == records.first,
-              records.allSatisfy({ $0.safeToInspect(currentBoot: currentBoot) }) else {
+              records.allSatisfy({ $0.safeToInspect(currentBoot: currentBoot) && $0.localWorkspace==records[0].localWorkspace }),
+              records[0].localWorkspace?.valid(for:pair.binding) != false else {
             throw LiteError.blocked("Lotto interrotto: identità o terminazione del processo non confermata")
         }
         var outcome = Outcome()
@@ -70,12 +73,14 @@ enum BatchRecovery {
         }
         // Fetch only the indexed ancestor rows; no full snapshot read.
         var parents: [String: FileStamp] = [:]
+        var ancestorEntries:[String:SnapshotEntry]=[:]
         var prefix = ""
         for part in path.split(separator: "/").dropLast() {
             prefix = prefix.isEmpty ? String(part) : prefix + "/" + part
-            guard let stamp = try db.entry(record.pair,path:prefix)?.target,
-                  stamp.kind == .directory else { throw MountedCopyError.destinationChanging }
-            parents[prefix] = stamp
+            guard let entry = try db.entry(record.pair,path:prefix),
+                  entry.target.kind == .directory else { throw MountedCopyError.destinationChanging }
+            parents[prefix] = entry.target
+            ancestorEntries[prefix]=entry
         }
         func target() throws -> SafeParent {
             guard let access = try parentOf(path,root:pair.target,device:pair.targetDevice,
@@ -103,6 +108,22 @@ enum BatchRecovery {
                 throw MountedCopyError.destinationChanging
             }
             return SnapshotEntry(target:actual,sourceProof:expected)
+        }
+        // Only a proved stopped local batch may salvage its staged content.
+        // On failed publication, acknowledge absence ONLY if the original
+        // final path is still absent. A successful rename followed by an
+        // error remains pending for normal byte-verified recovery next time.
+        // Unverified staged files and orphan workspaces are never deleted.
+        if let proof=record.localWorkspace {
+            do {
+                let workspace=try LocalBatchWorkspace.restore(proof,pair:pair,check:check)
+                return try LocalBatchPublication.publish(record,pair:pair,workspace:workspace.url,
+                    workspaceStamp:workspace.stamp,scratchStamp:workspace.scratchStamp,
+                    snapshot:ancestorEntries,cancelled:cancelled,check:check)
+            } catch {
+                if cancelled(){throw SeedVerificationError.cancelled}
+                try check()
+            }
         }
         // Confirm absence again on the same bound roots; a vanished parent
         // is not proof of absence. Retain reserved bytes on all outcomes.
