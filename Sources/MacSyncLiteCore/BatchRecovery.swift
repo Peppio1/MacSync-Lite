@@ -25,6 +25,15 @@ enum BatchRecovery {
               records[0].localWorkspace?.valid(for:pair.binding) != false else {
             throw LiteError.blocked("Lotto interrotto: identità o terminazione del processo non confermata")
         }
+        // Restore only the recorded workspace of a provably stopped worker.
+        // Capture the remaining manifest's known directories before publication.
+        // If restoration or capture fails, leave the workspace intact.
+        let cleanup:(LocalBatchWorkspace,[String:FileStamp])?
+        if let proof=records[0].localWorkspace,
+           let workspace=try? LocalBatchWorkspace.restore(proof,pair:pair,check:check),
+           let directories=try? workspace.captureDirectories(paths:records.map(\.path),check:check) {
+            cleanup=(workspace,directories)
+        } else {cleanup=nil}
         var outcome = Outcome()
         for record in records {
             try check()
@@ -56,6 +65,15 @@ enum BatchRecovery {
                                        event: detail, currentBoot: currentBoot)
             if let entry { outcome.confirmed[record.path] = entry }
             else { outcome.absent.append(record.path) }
+        }
+        // The journal is now clean only when all members were confirmed or
+        // proved absent. The persisted ownership proof is still available in
+        // memory. Prune empty known directories, even after an app restart.
+        // Nonempty, replaced or unknown objects must survive unchanged.
+        if outcome.unresolved.isEmpty,let (workspace,directories)=cleanup {
+            if (try? workspace.pruneEmptyDirectories(directories,check:check)) != true {
+                try? db.log(config.id,"lotto-temporanei","Area temporanea conservata: elementi non rimossi")
+            }
         }
         return outcome
     }
