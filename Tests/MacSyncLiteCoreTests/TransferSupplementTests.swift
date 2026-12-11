@@ -731,6 +731,58 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testLocalBatchRecoveryCleansWorkspaceWithOneRemainingMember()throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["Album/a.jpg","Album/b.jpg"]
+            let payload=Data([1,2,3])
+            for name in names {try write(payload,name,under:l.source)}
+            try fm.createDirectory(at:l.target.appendingPathComponent("Album"),withIntermediateDirectories:true)
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let pair=try BoundPair(l.pair)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let boot=MutationIntent.currentBootSession()
+            let ancestor=try FileStamp(rawStat(l.source.appendingPathComponent("Album")))
+            let workspace=try LocalBatchWorkspace.create(pair:pair,check:{try pair.verify()})
+            let records=try names.map{path -> MutationIntent in
+                var record=MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:["Album":ancestor],bootSession:boot)
+                record.localWorkspace=workspace.proof
+                return record
+            }
+            do {
+                let db=try SnapshotDatabase(url)
+                try db.beginNewFileBatch(records)
+                try write(payload,names[1],under:workspace.url)
+                let date=try XCTUnwrap(fm.attributesOfItem(atPath:l.source.appendingPathComponent(names[1]).path)[.modificationDate] as? Date)
+                try fm.setAttributes([.modificationDate:date],ofItemAtPath:workspace.url.appendingPathComponent(names[1]).path)
+                try db.markBatchQuiescent(l.pair.id)
+                // Model a previous recovery interrupted after proving the
+                // first member absent and retiring only that journal entry.
+                XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[0]).path))
+                XCTAssertFalse(fm.fileExists(atPath:workspace.url.appendingPathComponent(names[0]).path))
+                try db.completeBatchMember(l.pair.id,path:names[0],entry:nil,currentBoot:boot)
+            }
+            let db=try SnapshotDatabase(url)
+            XCTAssertEqual(try db.batch(l.pair.id).map(\.path),[names[1]])
+            let outcome=try BatchRecovery.reconcile(db:db,config:l.pair,pair:pair,
+                currentBoot:boot,cycle:UUID(),cancelled:{false},check:{try pair.verify()})
+            XCTAssertEqual(Set(outcome.confirmed.keys),[names[1]])
+            XCTAssertTrue(outcome.unresolved.isEmpty)
+            XCTAssertTrue(outcome.absent.isEmpty)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[1])),payload)
+            XCTAssertFalse(fm.fileExists(atPath:workspace.url.path))
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[0]).path))
+            XCTAssertFalse(try db.hasActiveBatch())
+            print("LITE_V015_BATCH_LOCAL_RECOVERY_LAST_MEMBER verified=true empty_workspace_removed=true")
+        }
+    }
+
     func testLocalRcloneBatchExclusivePublication()throws {
         guard let helper=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
             if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1" {
