@@ -1615,6 +1615,42 @@ final class TransferSupplementTests:XCTestCase {
         print("LITE_V015_BATCH_E2E_SMB files=\(names.count) bytes=\(payload.count*names.count) individual_s=\(single) grouped_s=\(grouped) speedup=\(single/grouped)")
     }
 
+    func testCoordinatedDestinationAuditThenSourceScanAndRclone()throws {
+        let (root,helper)=try smb()
+        try lab(root){l in
+            let fm=FileManager.default
+            let e=try engine(l,.rclone(helper))
+            try write(Data([1,2,3]),"already.jpg",under:l.source)
+            _=try e.verifyArchive([l.pair])
+            XCTAssertEqual(try sync(e,[l.pair]).copied,1)
+            let payload=Data(repeating:0x42,count:64*1024)
+            let names=["new-a.jpg","new-b.jpg"]
+            for name in names {try write(payload,name,under:l.source)}
+            var events:[String]=[]
+            let audited=try e.scanDestinations([l.pair],onScan:{side in
+                events.append(side == .destination ? "destination":"source")
+            })
+            XCTAssertEqual(audited.errors,0)
+            XCTAssertEqual(events,["destination"])
+            for name in names {XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(name).path))}
+            e.experimentalSMBBatches=true
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,onScan:{side in
+                events.append(side == .source ? "source":"destination")
+            },onProgress:{progress in
+                if progress.phase=="Trasferimento lotto" || progress.phase=="Trasferimento file" {events.append("copy")}
+            })
+            XCTAssertEqual(result.copied,2)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(Array(events.prefix(2)),["destination","source"])
+            XCTAssertEqual(events.filter{$0=="destination"}.count,1)
+            XCTAssertEqual(events.filter{$0=="source"}.count,1)
+            XCTAssertTrue(events.contains("copy"))
+            for name in names {XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),payload)}
+            XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+            print("LITE_COORDINATED_SCAN_ORDER destination=true source_before_copy=true no_duplicate_scan=true rclone=true")
+        }
+    }
+
     func testLocalRcloneBatchEndToEndTiming()throws {
         guard let executable=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
             if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1" {throw LiteError.blocked("Required pinned Rclone fixture absent")}
