@@ -2,9 +2,10 @@ import Foundation
 import Darwin
 
 /// A private, same-volume workspace for one local Rclone batch.
-/// The caller holds the archive lock. Only the creating process may prune
-/// this workspace, and only after the Rclone worker has definitely exited.
-/// Unverified files, nonempty directories and orphan workspaces are retained.
+/// The caller holds the archive lock and owns this workspace, or has restored
+/// its persisted identity from a provably stopped batch. Cleanup is permitted
+/// only after the Rclone worker has definitely exited. Unverified files,
+/// nonempty directories and orphan workspaces without proof are retained.
 struct LocalBatchWorkspace {
     let url:URL
     let stamp:FileStamp
@@ -140,8 +141,8 @@ struct LocalBatchWorkspace {
 
     /// Only rmdir proven empty directories; never delete staged files, links
     /// or unknown entries. A failed cleanup is not a failed transfer.
-    /// On process restart the in-memory ownership proof is unavailable;
-    /// orphan workspaces must be retained for later explicit recovery.
+    /// After restart, restore the exact persisted identity before calling.
+    /// Orphan workspaces without a journal proof must be retained.
     func pruneEmptyDirectories(_ captured:[String:FileStamp],check:()throws->Void)throws->Bool {
         try verify(check:check)
         for path in captured.keys.sorted(by:{$0.split(separator:"/").count > $1.split(separator:"/").count}) {
