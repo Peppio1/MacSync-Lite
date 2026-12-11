@@ -73,4 +73,39 @@ final class LiteCalendarPlanTests:XCTestCase {
         XCTAssertFalse(failed.claimSync())
         print("LITE_COORDINATED_CALENDAR same_day=true durable=true failure_blocked=true no_duplicate=true midnight=true")
     }
+
+    func testSchedulerDispatchReservesAuditDayAndWaitsForConnections()throws {
+        var calendar=Calendar(identifier:.gregorian)
+        calendar.timeZone=try XCTUnwrap(TimeZone(identifier:"Europe/Rome"))
+        var p=LiteCalendarPlan();p.weekdays=Set(1...7);p.syncHour=8
+        let audit=try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:11,hour:17)))
+        let morning=try XCTUnwrap(calendar.date(byAdding:.hour,value:-9,to:audit))
+        let finished=try XCTUnwrap(calendar.date(byAdding:.minute,value:12,to:audit))
+        func decide(_ now:Date,_ cycle:LiteCoordinatedCycle?=nil,destination:Bool=true,both:Bool=true,complete:Bool=true,enabled:Bool=true,consumed:Date?=nil)->LiteCalendarPlan.Dispatch {
+            p.coordinatedDispatch(now:now,auditDue:audit,consumed:consumed,cycle:cycle,
+                auditEnabled:enabled,syncEnabled:true,hasCompletePair:complete,
+                destinationReady:destination,sourceAndTargetReady:both,calendar:calendar)
+        }
+        XCTAssertEqual(decide(morning,complete:false),.independent)
+        XCTAssertEqual(decide(morning,enabled:false),.independent)
+        for hour in [8,17,22] {
+            p.syncHour=hour
+            guard case .reserve(let reserved)=decide(morning) else{return XCTFail("Expected reservation")}
+            XCTAssertEqual(decide(morning,reserved),.wait)
+            XCTAssertEqual(decide(audit,reserved,destination:false),.wait)
+            guard case .audit(var running)=decide(audit,reserved,both:false) else{return XCTFail("Expected destination audit")}
+            XCTAssertEqual(decide(finished,running),.wait)
+            XCTAssertTrue(running.finishAudit(success:true))
+            XCTAssertEqual(decide(finished,running,both:false),.wait)
+            guard case .sync(let claimed)=decide(finished,running) else{return XCTFail("Expected immediate sync")}
+            XCTAssertTrue(claimed.terminal)
+            XCTAssertEqual(decide(finished,claimed,consumed:claimed.syncSlot),.independent)
+            var failed=reserved
+            XCTAssertTrue(failed.beginAudit());XCTAssertTrue(failed.finishAudit(success:false))
+            XCTAssertEqual(decide(finished,failed,consumed:failed.syncSlot),.independent)
+        }
+        p.coordinateSameDay=false
+        XCTAssertEqual(decide(audit),.independent)
+        print("LITE_COORDINATED_DISPATCH actual_policy=true earlier_later_equal=true offline_wait=true incomplete_independent=true no_duplicate=true")
+    }
 }
