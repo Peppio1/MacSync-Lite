@@ -85,6 +85,15 @@ private final class Cancellation: @unchecked Sendable {
               nextSync.map({$0 >= cycle.syncSlot}) ?? true else{return nil}
         return "Dopo scansione destinazione"
     }
+    var nextOperationLabel:String {
+        if let cycle=settings.coordinatedCycle,!cycle.terminal,coordinatedSyncLabel != nil {
+            if cycle.phase == .awaitingSync {return "Sincronizzazione in attesa di connessioni"}
+            if cycle.phase == .auditRunning {return "Sincronizzazione dopo scansione"}
+            return "Scansione destinazione: "+liteDate(cycle.auditDue)
+        }
+        if coordinatedSyncLabel != nil {return "Scansione destinazione: "+liteDate(nextAudit)}
+        return liteDate([nextAudit,nextSync].compactMap{$0}.min())
+    }
     @Published var ready=false
     @Published var updateMode=false
     private var updateSession:SignedUpdateSession?
@@ -755,8 +764,7 @@ private struct LiteFolderZone:View {
             if model.busy {Button{model.stop()}label:{Label("Interrompi",systemImage:"stop.circle")}}
             else {Button{model.togglePause()}label:{Label(model.paused ? "Riprendi":"Sospendi",systemImage:model.paused ? "play":"pause")}.disabled(!model.ready)}
             Spacer()
-            let next=model.coordinatedSyncLabel != nil ? model.nextAudit : [model.nextAudit,model.nextSync].compactMap{$0}.min()
-            Text("Prossimo: "+liteDate(next)).font(.caption.weight(.medium)).foregroundStyle(MacSyncColors.blue(scheme))
+            Text("Prossimo: "+model.nextOperationLabel).font(.caption.weight(.medium)).foregroundStyle(MacSyncColors.blue(scheme))
         }.padding(10).background(MacSyncColors.panel(scheme))
     }
     private var overview:some View {
