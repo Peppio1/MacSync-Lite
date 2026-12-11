@@ -440,7 +440,7 @@ private final class Cancellation: @unchecked Sendable {
             let outcome:Result<MirrorResult,Error>
             do {
                 if audit && !sourceOnly {try LiteMountRecovery.requireExpectedDestinations(pairs:selected.filter(\.hasDestination),expected:cfg.expectedDestinations ?? [:],directory:directory)}
-                let engine=try MirrorEngine(stateDirectory:directory,expectedDestinations:cfg.expectedDestinations ?? [:])
+                let engine=try MirrorEngine(stateDirectory:directory,expectedDestinations:cfg.expectedDestinations ?? [:],enableRcloneBatches:true)
                 let observe:(LiteProgress)->Void={event in
                     DispatchQueue.main.async {
                         guard self.cancel === flag,self.busy else{return}
