@@ -44,6 +44,7 @@ private final class Cancellation: @unchecked Sendable {
                 // durable state while loading settings at startup.
                 if ready,settings.coordinatedCycle?.terminal==false {
                     settings.coordinatedCycle=nil
+                    save()
                 }
                 refreshCalendar(now:Date())
             }
