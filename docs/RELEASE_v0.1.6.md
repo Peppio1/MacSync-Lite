@@ -19,3 +19,6 @@ Le scadenze trascorse prima dell'avvio vengono saltate, non rese immediatamente 
 
 ## Collo di bottiglia della CI
 49607986300 tentativi 1 e 2: locale superato, SMB cancellato prima dell'esecuzione (nessuno step o log disponibile), package saltato. Causa infrastrutturale esatta non confermata. Spostato SMB su runner macOS 15 Intel già utilizzato per i test locali; gli upgrade 0.1.3/4/5, che utilizzano solo volumi locali, sono ora un job autonomo. Il package richiede tutti e tre i job (local, upgrade, smb); i collaudi SMB reali e i benchmark fotografici restano obbligatori. Nessuna modifica alle sorgenti del motore o UI. Nuovo workflow da validare.
+
+## Esito della separazione dei collaudi
+Run 49663684443: local success; upgrade success per 0.1.3, 0.1.4 e 0.1.5 esatte, marker seed/verify con lotto interrotto, worker incerto bloccato e archivi preservati. SMB Intel fallito nella preparazione Homebrew (timeout 8 min durante bootstrap CMake 4.5.1; nessun test SMB eseguito). Run 49600118742 prova che Samba 4.25.2 arm64_sequoia era installata come bottle su macos-15-arm64. Ripristinato il runner ARM soltanto per SMB, verifica preventiva bottle, limite installazione 15 min, job 55 min. Mantenuti upgrade indipendenti e package vincolato a tutti i gate; sorgenti/test immutati. Nuova CI da verificare.

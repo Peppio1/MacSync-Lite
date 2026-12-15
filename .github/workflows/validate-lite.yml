@@ -113,11 +113,11 @@ jobs:
           grep -F 'LITE_V016_UPGRADE_015 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
   smb:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # The ARM macOS queue cancelled two attempts before allocating a runner.
-    # Run the same genuine smbfs/Samba checks on Intel macOS 15 instead;
-    # neither the mount requirement nor the transfer assertions are relaxed.
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+    # ARM has a verified native Homebrew Samba bottle for macOS 15.
+    # Intel attempted source builds and timed out; retain independent local
+    # and upgrade jobs on Intel and the same genuine smbfs assertions here.
+    runs-on: macos-15
+    timeout-minutes: 55
     env:
       MACSYNC_LITE_REQUIRE_SMB: '1'
     steps:
@@ -143,10 +143,18 @@ jobs:
           print('LITE_TRANSFER_PARITY direct_implementation=true rclone_package=true')
           PY
       - name: Install Samba binary package
-        timeout-minutes: 8
+        timeout-minutes: 15
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: brew install samba
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          # Refuse to spend the job compiling Samba when the native bottle
+          # disappears. Require the exact architecture/OS bottle metadata.
+          brew info --json=v2 samba | python3 -c 'import json,sys; f=json.load(sys.stdin)["formulae"][0]; bottles=f["bottle"]["stable"]["files"]; assert "arm64_sequoia" in bottles, "Native Samba bottle unavailable"; print("Samba native bottle available:",f["versions"]["stable"])'
+          brew install samba
+          test -x "$(brew --prefix)/sbin/samba-dot-org-smbd"
+          "$(brew --prefix)/sbin/samba-dot-org-smbd" --version
       - name: Prepare disposable loopback SMB
         run: bash scripts/ci/prepare-local-samba.sh
       - name: Prepare pinned rclone
