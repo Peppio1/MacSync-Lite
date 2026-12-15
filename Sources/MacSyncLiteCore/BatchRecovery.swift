@@ -10,10 +10,11 @@ enum BatchRecovery {
         var confirmed: [String: SnapshotEntry] = [:]
         var absent: [String] = []
         var unresolved: [String] = []
+        var commitSeconds:TimeInterval=0
     }
 
     static func reconcile(db: SnapshotDatabase, config: MirrorPair, pair: BoundPair,
-                          currentBoot: String?, cycle: UUID? = nil,
+                          currentBoot: String?, cycle: UUID? = nil, normalCompletion:Bool=false,
                           cancelled: () -> Bool, check: () throws -> Void) throws -> Outcome {
         let records = try db.batch(config.id)
         guard !records.isEmpty else { return Outcome() }
@@ -35,9 +36,11 @@ enum BatchRecovery {
             cleanup=(workspace,directories)
         } else {cleanup=nil}
         var outcome = Outcome()
+        var confirmations:[(path:String,entry:SnapshotEntry?,event:LiteFileEvent?)]=[]
         for record in records {
             try check()
             if cancelled() { throw SeedVerificationError.cancelled }
+            let verificationStarted=ProcessInfo.processInfo.systemUptime
             let entry: SnapshotEntry?
             do {
                 entry = try inspect(record, db: db, pair: pair, cancelled: cancelled, check: check)
@@ -51,20 +54,33 @@ enum BatchRecovery {
                 continue
             }
             try check()
+            let verificationTime=ProcessInfo.processInfo.systemUptime-verificationStarted
+            let message=(normalCompletion ? "Conferma lotto: contenuto verificato byte per byte":"Recupero lotto: contenuto verificato byte per byte")+String(format:" (verifica/pubblicazione %.3f s)",verificationTime)
             let detail = entry.flatMap { confirmed in
                 cycle.map { id in
                     LiteFileEvent(cycle: id, kind: .new, path: record.path,
                                   sourceRoot: pair.source.path, destinationRoot: pair.target.path,
                                   bytes: confirmed.target.size,
-                                  message: "Recupero lotto: contenuto verificato byte per byte",
+                                  message: message,
                                   sourceRelativePath: record.originalSourcePath)
                 }
             }
             // Database failures are not swallowed as ordinary path conflicts.
-            try db.completeBatchMember(config.id, path: record.path, entry: entry,
-                                       event: detail, currentBoot: currentBoot)
+            if normalCompletion {
+                confirmations.append((path:record.path,entry:entry,event:detail))
+            } else {
+                let began=ProcessInfo.processInfo.systemUptime
+                try db.completeBatchMember(config.id,path:record.path,entry:entry,event:detail,currentBoot:currentBoot)
+                outcome.commitSeconds+=ProcessInfo.processInfo.systemUptime-began
+            }
             if let entry { outcome.confirmed[record.path] = entry }
             else { outcome.absent.append(record.path) }
+        }
+        if normalCompletion {
+            try check()
+            let began=ProcessInfo.processInfo.systemUptime
+            try db.completeBatchMembers(config.id,outcomes:confirmations,currentBoot:currentBoot)
+            outcome.commitSeconds+=ProcessInfo.processInfo.systemUptime-began
         }
         // The journal is now clean only when all members were confirmed or
         // proved absent. The persisted ownership proof is still available in

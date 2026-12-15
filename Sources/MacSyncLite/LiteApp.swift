@@ -32,7 +32,7 @@ private final class Cancellation: @unchecked Sendable {
 @MainActor private final class Model: ObservableObject {
     @Published var settings=Settings() {
         didSet {
-            guard settings != oldValue else{return}
+            guard !loadingState,settings != oldValue else{return}
             save()
             if settings.pairs != oldValue.pairs && !previewOnly {
                 archive=LiteArchiveSummary(pairs:settings.pairs);saveArchive()
@@ -94,7 +94,9 @@ private final class Cancellation: @unchecked Sendable {
         if coordinatedSyncLabel != nil {return "Scansione destinazione: "+liteDate(nextAudit)}
         return liteDate([nextAudit,nextSync].compactMap{$0}.min())
     }
+    private var loadingState=true
     @Published var ready=false
+    var canReset:Bool {!busy && !updateMode && !probeInFlight && !previewOnly && appLock != nil}
     @Published var updateMode=false
     private var updateSession:SignedUpdateSession?
     @Published var log:[String]=[]
@@ -104,7 +106,7 @@ private final class Cancellation: @unchecked Sendable {
     private var cancel:Cancellation?
     init(previewOnly:Bool=false) {
         self.previewOnly=previewOnly
-        if previewOnly {ready=true;return}
+        if previewOnly {loadingState=false;ready=true;return}
         Self.current=self
         do {
             try FileManager.default.createDirectory(at:state,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -132,27 +134,30 @@ private final class Cancellation: @unchecked Sendable {
                 let latestAudit=history.first{automaticAuditKinds.contains($0.kind)}
                 lastAuditAttempt=latestAudit?.finished
             }
+            loadingState=false
             if settings.calendarPlan == nil {
                 // Do not silently convert old minute schedules into unattended daily writes.
                 settings.syncEnabled=false
                 settings.auditEnabled=false
                 settings.calendarPlan=LiteCalendarPlan()
             }
+            let now=Date()
             if var cycle=settings.coordinatedCycle {
                 if settings.auditEnabled && settings.syncEnabled && plan.coordinatesSameDay {
-                    cycle.restoreAfterRestart()
+                    // A previously missed automatic occurrence must not
+                    // launch at login. Preserve only a genuinely future audit.
+                    cycle.restoreAfterRestart(at:now)
                     var cfg=settings;cfg.coordinatedCycle=cycle
                     if cycle.terminal {cfg.lastAutomaticSyncSlot=max(cfg.lastAutomaticSyncSlot ?? cycle.syncSlot,cycle.syncSlot)}
                     settings=cfg
                 } else {settings.coordinatedCycle=nil}
             }
-            let now=Date()
             refreshCalendar(now:now)
             refreshHealth(force:true)
             timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
                 Task { @MainActor in self?.tick() }
             }
-        } catch { status=error.localizedDescription }
+        } catch { loadingState=false;ready=false;status="Avvio non completato: "+error.localizedDescription }
     }
     var plan:LiteCalendarPlan { settings.calendarPlan ?? LiteCalendarPlan() }
     func changePlan(_ edit:(inout LiteCalendarPlan)->Void) {
@@ -273,9 +278,19 @@ private final class Cancellation: @unchecked Sendable {
         settings.pairs.removeAll{$0.id==id}
     }
     func resetApplicationData(){
-        guard ready,!busy,!updateMode,!probeInFlight,!previewOnly,appLock != nil else{return}
+        guard canReset else {
+            status="Azzeramento non disponibile: attendere la fine delle operazioni o del controllo connessioni."
+            return
+        }
         do {
-            try LiteFactoryReset.schedule(in:state,configuredPaths:settings.pairs.flatMap{[$0.source,$0.destination]})
+            // Recover saved paths even if initialization failed before decoding them.
+            let settingsFile=state.appendingPathComponent("settings.json")
+            var paths=settings.pairs.flatMap{[$0.source,$0.destination]}
+            if FileManager.default.fileExists(atPath:settingsFile.path) {
+                let saved=try JSONDecoder().decode(Settings.self,from:Data(contentsOf:settingsFile))
+                paths+=saved.pairs.flatMap{[$0.source,$0.destination]}
+            }
+            try LiteFactoryReset.schedule(in:state,configuredPaths:paths)
             ready=false
             timer?.invalidate()
             // The helper waits for the application process to exit, so the
@@ -291,7 +306,10 @@ private final class Cancellation: @unchecked Sendable {
                 }
             }
             NSApp.terminate(nil)
-        } catch {status="Azzeramento non eseguito: "+error.localizedDescription}
+        } catch {
+            status="Azzeramento non eseguito: "+error.localizedDescription
+            let alert=NSAlert();alert.messageText="Azzeramento non eseguito";alert.informativeText=error.localizedDescription;alert.runModal()
+        }
     }
     func togglePause(){paused.toggle()}
     var supportDirectory:URL {state}
@@ -427,7 +445,8 @@ private final class Cancellation: @unchecked Sendable {
         let selected=settings.pairs.filter{row in
             sourceOnly ? row.hasSource:destinationOnly ? row.hasDestination:audit ? (row.hasSource || row.hasDestination):row.isComplete
         }
-        guard ready,!busy,!updateMode,!probeInFlight,!selected.isEmpty else{
+        guard ready else{return}
+        guard !busy,!updateMode,!probeInFlight,!selected.isEmpty else{
             if !busy {status=sourceOnly ? "Configurare almeno una sorgente.":destinationOnly ? "Configurare almeno una destinazione.":audit ? "Configurare almeno una cartella.":"Configurare almeno una coppia completa."};return
         }
         let cfg=settings, directory=state, flag=Cancellation(),cycle=UUID()
@@ -449,8 +468,8 @@ private final class Cancellation: @unchecked Sendable {
                 }
                 let value:MirrorResult
                 if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else if destinationOnly {value=try engine.scanDestinations(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else if audit {value=try engine.verifyArchive(selected,cancelled:flag.isCancelled,onProgress:observe)}
+                else if destinationOnly {value=try engine.scanDestinations(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
+                else if audit {value=try engine.verifyArchive(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
                 else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
@@ -480,6 +499,8 @@ private final class Cancellation: @unchecked Sendable {
                             self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese."
                         }
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
+                        if let timing=value.batchTimingSummary {self.status+=" "+timing+"."}
+                        if let index=value.ancestorIndexSummary {self.status+=" "+index+"."}
                     }
                 case .failure(let error):
                     if !audit {self.lastSync=now;self.result=nil;self.archive.destinationCapacity=nil;self.saveArchive()}
@@ -972,6 +993,7 @@ private struct LiteFolderZone:View {
                 Divider()
                 Toggle("Coordina scansione destinazione e sincronizzazione",isOn:Binding(get:{model.plan.coordinatesSameDay},set:{v in model.changePlan{$0.coordinateSameDay=v}}))
                 Label("Nello stesso giorno: scansione destinazione, poi sincronizzazione immediata (scansione sorgenti e trasferimenti), indipendentemente dagli orari. Un errore o annullamento sospende il ciclo concatenato.",systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
+                Text("Le operazioni pianificate saltate mentre il Mac o l’app erano spenti non vengono recuperate all’avvio. Si riprende dalla prossima scadenza.").font(.caption).foregroundStyle(.secondary)
             }.disabled(locked)
             LitePanel("Avvio e background",icon:"power"){
                 Toggle("Avvia al login macOS",isOn:Binding(get:{login.enabled},set:{login.setEnabled($0)})).disabled(!login.isAvailable || locked)
@@ -1013,7 +1035,8 @@ private struct LiteFolderZone:View {
                 Button("Azzera dati…",role:.destructive){
                     confirmation=LiteConfirmation(title:"Azzerare i dati di MacSync-Lite?",message:"Il programma chiuderà e si riavvierà con una configurazione vuota. I file sincronizzati e i dati di MacSync originale restano intatti.",icon:"trash",button:"Azzera e riavvia",destructive:true,action:{model.resetApplicationData()})
                 }
-            }.disabled(locked)
+                if !model.ready {Text(model.status).font(.caption).foregroundStyle(.secondary)}
+            }.disabled(!model.canReset)
         }
     }
     private func timeEditor(audit:Bool)->some View {

@@ -184,10 +184,21 @@ final class SnapshotDatabase {
         }
         return SavedPair(binding:header.0,dirty:header.1,verifiedAt:header.2,entries:entries)
     }
-    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry])throws {
+    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry],stoppedBatchBoot:String?=nil,allowStoppedBatch:Bool=false)throws {
         batchAliases.removeValue(forKey:id)
         try transaction {
-            try requireNoBatch(id)
+            let outstanding=try batch(id)
+            if !outstanding.isEmpty {
+                // A complete, explicit destination inventory may supersede
+                // a stopped batch. Never publish staged content or grant
+                // a source proof for a member merely observed in the scan.
+                guard allowStoppedBatch,try self.binding(id)==binding,
+                      try isDirty(id)==true,try pending(id)==outstanding.first,
+                      outstanding.allSatisfy({$0.safeToInspect(currentBoot:stoppedBatchBoot)}),
+                      outstanding.allSatisfy({entries[$0.path]?.sourceProof==nil})
+                else{throw LiteError.blocked("Lotto precedente ancora in verifica")}
+                try storeBatch(id,[])
+            }
             try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(binding),2,s)
                 guard sqlite3_bind_double(s,3,Date().timeIntervalSince1970)==SQLITE_OK else { throw failure() }
@@ -246,6 +257,34 @@ final class SnapshotDatabase {
                 guard rc==SQLITE_ROW,let raw=sqlite3_column_text(s,0),
                       let id=UUID(uuidString:String(cString:raw)) else{throw failure()}
                 rows.append(try decodePending(id,blob(s,1)))
+            }
+        }
+    }
+    /// Every outstanding member must be proved stopped, not just the
+    /// representative pending row. Fail closed on orphaned batch guards.
+    func requireStoppedWorkers(currentBoot:String?)throws {
+        let rows=try pending()
+        var batchIDs=Set<UUID>()
+        if batchSchemaAvailable {
+            batchIDs=try statement("SELECT pair FROM lite_batch"){s in
+                var ids=Set<UUID>()
+                while true {
+                    let rc=sqlite3_step(s)
+                    if rc==SQLITE_DONE{return ids}
+                    guard rc==SQLITE_ROW,let raw=sqlite3_column_text(s,0),
+                          let id=UUID(uuidString:String(cString:raw)) else{throw failure()}
+                    ids.insert(id)
+                }
+            }
+        }
+        guard batchIDs.isSubset(of:Set(rows.map(\.pair))) else {
+            throw LiteError.blocked("Journal lotto senza protezione coerente")
+        }
+        for row in rows {
+            let members=try batch(row.pair)
+            guard row.safeToInspect(currentBoot:currentBoot),
+                  members.allSatisfy({$0.safeToInspect(currentBoot:currentBoot)}) else {
+                throw LiteError.blocked("Processo precedente non confermato come terminato: riavviare il Mac")
             }
         }
     }
@@ -421,28 +460,41 @@ final class SnapshotDatabase {
     /// Caller must verify the live object/absence and source identity first.
     /// A nil entry means verified absence; no capacity credit is issued.
     func completeBatchMember(_ id:UUID,path:String,entry:SnapshotEntry?,event:LiteFileEvent?=nil,currentBoot:String?)throws {
+        try completeBatchMembers(id, outcomes:[(path:path,entry:entry,event:event)],currentBoot:currentBoot)
+    }
+    /// Confirm only already-verified members. One FULL transaction per
+    /// successful batch, rather than rewriting the entire journal per file.
+    /// A crash before commit retains the original durable intents.
+    func completeBatchMembers(_ id:UUID,outcomes:[(path:String,entry:SnapshotEntry?,event:LiteFileEvent?)],currentBoot:String?)throws {
+        guard !outcomes.isEmpty else{return}
         try transaction {
             var rows=try batch(id)
-            guard let index=rows.firstIndex(where:{exact($0.path,path)}),
-                  try isDirty(id)==true,
-                  try pending(id)==rows.first,
-                  rows.allSatisfy({$0.safeToInspect(currentBoot:currentBoot)}),
-                  try self.entry(id,path:path)==nil else{throw LiteError.blocked("Esito lotto non riconciliabile")}
-            let intent=rows[index]
-            if let entry {
-                guard let source=intent.source,entry.target.kind == .file,
-                      entry.sourceProof==source,source.metadataMatches(entry.target) else {
-                    throw MountedCopyError.destinationChanging
-                }
-                if let event {
-                    guard event.kind == .new,exact(event.path,path),event.bytes==entry.target.size else{throw LiteError.blocked("Evento lotto incoerente")}
-                }
-                try put(id,path,entry)
-            } else if event != nil {
-                throw LiteError.blocked("Nessuna conferma per file assente")
+            guard try isDirty(id)==true,try pending(id)==rows.first,
+                  rows.allSatisfy({$0.safeToInspect(currentBoot:currentBoot)}) else{
+                throw LiteError.blocked("Esito lotto non riconciliabile")
             }
-            if let event {try appendEvent(event)}
-            rows.remove(at:index)
+            for outcome in outcomes {
+                let path=outcome.path
+                guard let index=rows.firstIndex(where:{exact($0.path,path)}),
+                      try self.entry(id,path:path)==nil else{throw LiteError.blocked("Esito lotto non riconciliabile")}
+                let intent=rows[index]
+                if let entry=outcome.entry {
+                    guard let source=intent.source,entry.target.kind == .file,
+                          entry.sourceProof==source,source.metadataMatches(entry.target) else{
+                        throw MountedCopyError.destinationChanging
+                    }
+                    if let event=outcome.event {
+                        guard event.kind == .new,exact(event.path,path),event.bytes==entry.target.size else{
+                            throw LiteError.blocked("Evento lotto incoerente")
+                        }
+                    }
+                    try put(id,path,entry)
+                } else if outcome.event != nil {
+                    throw LiteError.blocked("Nessuna conferma per file assente")
+                }
+                if let event=outcome.event {try appendEvent(event)}
+                rows.remove(at:index)
+            }
             try storeBatch(id,rows)
         }
     }

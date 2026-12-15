@@ -77,13 +77,22 @@ public struct LiteCalendarPlan: Codable, Equatable, Sendable {
     public func nextAudit(after now:Date,last:Date?,calendar:Calendar = .current)->Date? {
         guard (1...365).contains(auditDays),(0...23).contains(auditHour),(0...59).contains(auditMinute) else{return nil}
         let base=calendar.startOfDay(for:last ?? now)
-        guard let day=calendar.date(byAdding:.day,value:last == nil ? 0:auditDays,to:base),
-              let due=calendar.date(bySettingHour:auditHour,minute:auditMinute,second:0,of:day) else{return nil}
-        if due>now{return due}
-        // A missed audit becomes due once, at the next scheduler tick.
-        if last != nil{return now}
-        guard let tomorrow=calendar.date(byAdding:.day,value:1,to:base) else{return nil}
-        return calendar.date(bySettingHour:auditHour,minute:auditMinute,second:0,of:tomorrow)
+        let today=calendar.startOfDay(for:now)
+        // Keep the configured calendar cadence anchored to the last known
+        // audit, but discard all occurrences elapsed while the app was off.
+        // Never manufacture an immediate due date from an old occurrence.
+        let elapsed=calendar.dateComponents([.day],from:base,to:today).day ?? 0
+        let firstOffset=last == nil ? 0:max(1,max(0,elapsed)/auditDays)*auditDays
+        func slot(_ offset:Int)->Date? {
+            guard let day=calendar.date(byAdding:.day,value:offset,to:base),
+                  let due=calendar.date(bySettingHour:auditHour,minute:auditMinute,second:0,of:day,
+                                        matchingPolicy:.nextTime,repeatedTimePolicy:.first,direction:.forward),
+                  calendar.isDate(due,inSameDayAs:day) else{return nil}
+            return due
+        }
+        guard let first=slot(firstOffset) else{return nil}
+        if first>now{return first}
+        return slot(firstOffset+(last == nil ? 1:auditDays)).flatMap{$0>now ? $0:nil}
     }
 }
 
@@ -111,9 +120,12 @@ public struct LiteCoordinatedCycle:Codable,Equatable,Sendable {
         guard phase == .awaitingSync else{return false}
         phase = .syncClaimed;return true
     }
-    /// An interrupted read-only audit may be repeated. A claimed sync must
-    /// never be automatically launched twice for its original occurrence.
-    public mutating func restoreAfterRestart(){
-        if phase == .auditRunning {phase = .awaitingAudit}
+    /// On a new app session, keep only a reservation whose audit is
+    /// still in the future. Interrupted or overdue automatic chains are
+    /// terminal: no catch-up audit or sync after a shutdown/restart.
+    /// The caller consumes the original sync slot when a chain is blocked.
+    public mutating func restoreAfterRestart(at now:Date){
+        guard !terminal else{return}
+        if phase != .awaitingAudit || auditDue<=now {phase = .blocked}
     }
 }

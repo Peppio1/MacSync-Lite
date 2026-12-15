@@ -3,6 +3,64 @@ import XCTest
 @testable import MacSyncLiteCore
 
 final class LiteCalendarPlanTests:XCTestCase {
+    func testWeekendShutdownSkipsMissedAutomaticOccurrences()throws {
+        var calendar=Calendar(identifier:.gregorian)
+        calendar.timeZone=try XCTUnwrap(TimeZone(identifier:"Europe/Rome"))
+        func date(_ day:Int,_ hour:Int,_ minute:Int=0)throws->Date {
+            try XCTUnwrap(calendar.date(from:DateComponents(year:2026,month:12,day:day,hour:hour,minute:minute)))
+        }
+        let friday=try date(11,10)
+        let monday=try date(14,8)
+        let mondayLate=try date(14,11)
+        let mondayAudit=try date(14,9)
+        let mondaySync=try date(14,10)
+        let tuesdayAudit=try date(15,9)
+        let tuesdaySync=try date(15,10)
+        var plan=LiteCalendarPlan()
+        plan.weekdays=[2,3,4,5,6];plan.syncHour=10
+        plan.auditDays=1;plan.auditHour=9
+        XCTAssertEqual(plan.nextAudit(after:monday,last:friday,calendar:calendar),mondayAudit)
+        XCTAssertEqual(plan.nextUnconsumedSync(after:monday,consumed:nil,calendar:calendar),mondaySync)
+        XCTAssertEqual(plan.nextAudit(after:mondayLate,last:friday,calendar:calendar),tuesdayAudit)
+        XCTAssertEqual(plan.nextUnconsumedSync(after:mondayLate,consumed:nil,calendar:calendar),tuesdaySync)
+        XCTAssertEqual(plan.nextAudit(after:mondayAudit,last:friday,calendar:calendar),tuesdayAudit)
+        XCTAssertEqual(plan.nextAudit(after:monday,last:nil,calendar:calendar),mondayAudit)
+        // Preserve the phase of a multi-day interval, rather than resetting
+        // it to Monday or replaying a missed weekend occurrence.
+        plan.auditDays=2
+        XCTAssertEqual(plan.nextAudit(after:monday,last:friday,calendar:calendar),tuesdayAudit)
+        plan.auditDays=7
+        let missedSaturday=try date(5,10)
+        let nextSaturday=try date(19,9)
+        XCTAssertEqual(plan.nextAudit(after:monday,last:missedSaturday,calendar:calendar),nextSaturday)
+        // A coordinated weekend reservation left in any nonterminal phase
+        // must not run on Monday, nor consume Monday's own scheduled slot.
+        plan.auditDays=1;plan.weekdays=Set(1...7)
+        let sunday=try date(13,9)
+        for phase in 0..<3 {
+            var old=try XCTUnwrap(plan.coordinatedCycle(auditDue:sunday,consumed:nil,calendar:calendar))
+            if phase>=1 {XCTAssertTrue(old.beginAudit())}
+            if phase>=2 {XCTAssertTrue(old.finishAudit(success:true))}
+            old=try JSONDecoder().decode(LiteCoordinatedCycle.self,from:JSONEncoder().encode(old))
+            old.restoreAfterRestart(at:monday)
+            XCTAssertTrue(old.terminal)
+            XCTAssertEqual(old.phase,.blocked)
+            XCTAssertEqual(plan.nextUnconsumedSync(after:monday,consumed:old.syncSlot,calendar:calendar),mondaySync)
+            guard case .reserve(let fresh)=plan.coordinatedDispatch(now:monday,auditDue:mondayAudit,consumed:old.syncSlot,cycle:old,auditEnabled:true,syncEnabled:true,hasCompletePair:true,destinationReady:true,sourceAndTargetReady:true,calendar:calendar) else{return XCTFail("Expected today's fresh reservation")}
+            XCTAssertEqual(fresh.auditDue,mondayAudit)
+            XCTAssertEqual(fresh.syncSlot,mondaySync)
+        }
+        // Today's audit can still be reserved even if the nominal sync
+        // hour is earlier, as long as that audit is genuinely in the future.
+        plan.syncHour=7
+        var future=try XCTUnwrap(plan.coordinatedCycle(auditDue:mondayAudit,consumed:nil,calendar:calendar))
+        future.restoreAfterRestart(at:monday)
+        XCTAssertEqual(future.phase,.awaitingAudit)
+        future.restoreAfterRestart(at:mondayAudit)
+        XCTAssertEqual(future.phase,.blocked)
+        print("LITE_V016_NO_STARTUP_CATCHUP weekend=true daily=true multi_day=true weekly=true stale_chain_blocked=true future_chain_preserved=true")
+    }
+
     func testSelectedWeekdaysAndLocalAuditInterval()throws {
         var calendar=Calendar(identifier:.gregorian)
         calendar.timeZone=try XCTUnwrap(TimeZone(identifier:"Europe/Rome"))
@@ -51,17 +109,21 @@ final class LiteCalendarPlanTests:XCTestCase {
         XCTAssertFalse(cycle.claimSync())
         XCTAssertTrue(cycle.beginAudit())
         cycle=try JSONDecoder().decode(LiteCoordinatedCycle.self,from:JSONEncoder().encode(cycle))
-        cycle.restoreAfterRestart()
-        XCTAssertEqual(cycle.phase,.awaitingAudit)
-        XCTAssertTrue(cycle.beginAudit())
+        // A running audit interrupted by an application restart is not
+        // replayed. A continuous session still supports midnight completion.
+        var interrupted=cycle
+        interrupted.restoreAfterRestart(at:tomorrow)
+        XCTAssertEqual(interrupted.phase,.blocked)
         XCTAssertTrue(cycle.finishAudit(success:true))
         cycle=try JSONDecoder().decode(LiteCoordinatedCycle.self,from:JSONEncoder().encode(cycle))
-        cycle.restoreAfterRestart()
+        var waitingAfterRestart=cycle
+        waitingAfterRestart.restoreAfterRestart(at:tomorrow)
+        XCTAssertEqual(waitingAfterRestart.phase,.blocked)
         XCTAssertEqual(cycle.phase,.awaitingSync)
         XCTAssertTrue(cycle.claimSync())
         XCTAssertTrue(cycle.terminal)
         XCTAssertFalse(cycle.claimSync())
-        cycle.restoreAfterRestart()
+        cycle.restoreAfterRestart(at:tomorrow)
         XCTAssertFalse(cycle.claimSync())
         let next=try XCTUnwrap(plan.nextUnconsumedSync(after:tomorrow,consumed:cycle.syncSlot,calendar:calendar))
         XCTAssertEqual(calendar.component(.day,from:next),12)
