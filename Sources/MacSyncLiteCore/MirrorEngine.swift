@@ -34,9 +34,7 @@ public final class MirrorEngine {
     }
     private func requireQuiescent(allowBatchRecovery:Bool=false)throws{
         if !allowBatchRecovery,try db.hasActiveBatch(){throw LiteError.blocked("Lotto interrotto ancora da riconciliare mediante sincronizzazione")}
-        guard try db.pending().allSatisfy({$0.safeToInspect(currentBoot:bootSession)}) else {
-            throw LiteError.blocked("Trasferimento interrotto da arresto anomalo: riavviare il Mac per garantire la terminazione di Rclone prima di riprendere")
-        }
+        try db.requireStoppedWorkers(currentBoot:bootSession)
     }
     private func check(_ pair:BoundPair,_ cancelled:()->Bool) throws {
         if cancelled() { throw SeedVerificationError.cancelled }
@@ -139,7 +137,7 @@ public final class MirrorEngine {
     /// Full scheduled audit includes any independently configured side.
     public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        try requireQuiescent()
+        try requireQuiescent(allowBatchRecovery:true)
         return try inventoryDestinations(configuration,full:true,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
     }
     /// Read a single configured side without requiring the opposite side.
@@ -190,6 +188,7 @@ public final class MirrorEngine {
         var measurements:[(URL,DirectoryBinding)]=[]
         for (config,pair) in bound {
             let previous=try read(config,pair)
+            let stoppedPaths=Set(try db.batch(config.id).map(\.path))
             let source=allSource ? try scan(pair,.source,cancelled,onScan,onProgress):[:]
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
             if allSource{sourceTotals.add(source)}
@@ -199,10 +198,13 @@ public final class MirrorEngine {
                 var proof:FileStamp?
                 if let old=previous?.entries[path],old.target==actual {proof=old.sourceProof}
                 else if previous==nil,let observed=source[path],observed.kind == .file,observed.metadataMatches(actual){proof=observed}
-                rows[path]=SnapshotEntry(target:actual,sourceProof:proof)
+                // An interrupted new-file member is not a confirmed copy.
+                // Keep the actual target, but force normal verification/copy
+                // on the next sync rather than treating metadata as proof.
+                rows[path]=SnapshotEntry(target:actual,sourceProof:stoppedPaths.contains(path) ? nil:proof)
             }
             try check(pair,cancelled)
-            try db.replace(config.id,binding:pair.binding,entries:rows)
+            try db.replace(config.id,binding:pair.binding,entries:rows,stoppedBatchBoot:bootSession,allowStoppedBatch:true)
             try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
             measurements.append((pair.target,pair.binding.target))
         }
@@ -268,7 +270,7 @@ public final class MirrorEngine {
     /// contribute totals and capacity but never create a mirror baseline.
     public func scanDestinations(_ configuration:[MirrorPair],cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        try requireQuiescent()
+        try requireQuiescent(allowBatchRecovery:true)
         return try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
     }
 
@@ -1100,8 +1102,10 @@ public final class MirrorEngine {
                             // Persist all intents and the complete capacity debit
                             // before launching any subprocess. Never fall back
                             // to individual copies once a batch is journaled.
+                            let journalStarted=ProcessInfo.processInfo.systemUptime
                             try db.beginNewFileBatch(records)
                             capacities=try db.capacities()
+                            let transferStarted=ProcessInfo.processInfo.systemUptime
                             var transferError:Error?
                             do {
                                 _=try BatchPreflight.validate(records,pair:plan.pair,snapshot:plan.target,check:{try self.check(plan.pair,cancelled)})
@@ -1120,12 +1124,17 @@ public final class MirrorEngine {
                             // copyNewBatch returns only once its child has stopped.
                             // If the process crashes before this point, boot proof
                             // is required before any reconciliation.
+                            let transferredAt=ProcessInfo.processInfo.systemUptime
                             try db.markBatchQuiescent(plan.config.id)
                             try check(plan.pair,cancelled)
-                            // BatchRecovery owns both exclusive publication and
-                            // empty-only workspace cleanup, including restart.
+                            let verifyStarted=ProcessInfo.processInfo.systemUptime
+                            report(transferError==nil ? "Conferma lotto":"Recupero lotto interrotto",label,force:true)
+                            // Normal completion can commit verified outcomes
+                            // together. Interrupted recovery remains incremental.
                             let outcome=try BatchRecovery.reconcile(db:db,config:plan.config,pair:plan.pair,currentBoot:bootSession,
-                                cycle:cycle,cancelled:cancelled,check:{try self.check(plan.pair,cancelled)})
+                                cycle:cycle,normalCompletion:transferError==nil,cancelled:cancelled,check:{try self.check(plan.pair,cancelled)})
+                            let verifiedAt=ProcessInfo.processInfo.systemUptime
+                            let timing=String(format:"journal=%.3fs trasferimento=%.3fs verifica=%.3fs",transferStarted-journalStarted,transferredAt-transferStarted,verifiedAt-verifyStarted)
                             for record in records {
                                 consumedBatchPaths.insert(record.path);completed+=1
                                 if let entry=outcome.confirmed[record.path] {
@@ -1147,7 +1156,7 @@ public final class MirrorEngine {
                             if !continueOnError && (!outcome.absent.isEmpty || !outcome.unresolved.isEmpty){
                                 throw LiteError.blocked("Lotto non completato: riprendere la sincronizzazione")
                             }
-                            try db.log(plan.config.id,"lotto-rclone","file="+String(records.count)+" confermati="+String(outcome.confirmed.count))
+                            try db.log(plan.config.id,"lotto-rclone","file="+String(records.count)+" confermati="+String(outcome.confirmed.count)+" "+timing)
                             report("Trasferimento lotto",label,force:true)
                             continue
                         }

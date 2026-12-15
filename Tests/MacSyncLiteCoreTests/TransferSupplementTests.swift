@@ -949,6 +949,68 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testStoppedBatchAllowsReadOnlyAuditAndReset()throws {
+        try lab { l in
+            let fm=FileManager.default
+            let names=["a.jpg","b.jpg"]
+            for name in names {try write(Data([1,2,3]),name,under:l.source)}
+            do {
+                let e=try engine(l,.native)
+                _=try e.verifyArchive([l.pair])
+            }
+            try localFixtureBudget(l)
+            let url=l.state.appendingPathComponent("snapshot.sqlite3")
+            let boot=MutationIntent.currentBootSession()
+            let intents=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),sourceParents:[:],bootSession:boot)
+            }
+            do {
+                let db=try SnapshotDatabase(url)
+                try db.beginNewFileBatch(intents)
+            }
+            XCTAssertThrowsError(try LiteFactoryReset.schedule(in:l.state,configuredPaths:[l.source.path,l.target.path]))
+            do {let e=try engine(l,.native);XCTAssertThrowsError(try e.scanDestinations([l.pair]))}
+            try write(Data([9,8,7]),names[0],under:l.target)
+            do {let db=try SnapshotDatabase(url);try db.markBatchQuiescent(l.pair.id)}
+            do {
+                let e=try engine(l,.native)
+                XCTAssertThrowsError(try e.scanDestinations([l.pair],cancelled:{true}))
+                XCTAssertTrue(try SnapshotDatabase(url).hasActiveBatch())
+                _=try e.scanDestinations([l.pair])
+            }
+            do {
+                let db=try SnapshotDatabase(url)
+                XCTAssertFalse(try db.hasActiveBatch())
+                let saved=try XCTUnwrap(db.read(l.pair.id))
+                XCTAssertNil(saved.entries[names[0]]?.sourceProof)
+                XCTAssertNotNil(saved.entries[names[0]])
+                XCTAssertNil(saved.entries[names[1]])
+            }
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),Data([9,8,7]))
+            XCTAssertFalse(fm.fileExists(atPath:l.target.appendingPathComponent(names[1]).path))
+            // Seed another stopped new-file batch and verify the reset is
+            // permitted without touching either archive.
+            try localFixtureBudget(l)
+            let newNames=["c.jpg","d.jpg"]
+            for name in newNames {try write(Data([4]),name,under:l.source)}
+            let pending=try newNames.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),sourceParents:[:],bootSession:boot)
+            }
+            do {
+                let db=try SnapshotDatabase(url)
+                try db.beginNewFileBatch(pending)
+                try db.markBatchQuiescent(l.pair.id)
+            }
+            try LiteFactoryReset.schedule(in:l.state,configuredPaths:[l.source.path,l.target.path])
+            XCTAssertTrue(try LiteFactoryReset.completeIfScheduled(in:l.state))
+            XCTAssertFalse(fm.fileExists(atPath:url.path))
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(names[0])),Data([9,8,7]))
+            XCTAssertEqual(try Data(contentsOf:l.source.appendingPathComponent(newNames[0])),Data([4]))
+        }
+    }
+
     func testNewFileBatchJournalDurableIndependentCompletion() throws {
         try lab { l in
             let fm=FileManager.default

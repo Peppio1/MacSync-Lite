@@ -1,0 +1,8 @@
+# MacSync-Lite v0.1.6 — Build 7 (candidata, non pubblicabile)
+
+Prima fase correttiva dopo il collaudo operativo v0.1.5 del 15 dicembre 2026.
+- Azzeramento consentito dopo prova della terminazione di tutti i worker; nessuna modifica alle radici sincronizzate.
+- Scansione destinazione esplicita dopo lotto fermo: sostituzione atomica dello snapshot e del journal della coppia; nessuna pubblicazione temporanei, nessuna prova sorgente assegnata ai membri incerti.
+- Interfaccia: reset accessibile anche se l'inizializzazione fallisce, errore esplicito, niente sovrascrittura della diagnostica con messaggi di configurazione. Caricamento iniziale senza salvare prematuramente i riepiloghi.
+- Conferme normali raggruppate in un'unica transazione FULL per lotto, recupero interrotto ancora incrementale. Verifiche byte per byte e controlli di sicurezza preservati. Nuova fase e misure dei tempi di journal, trasferimento e verifica nel registro tecnico.
+- Validazione e benchmark rappresentativi ancora necessari; non pubblicare.
