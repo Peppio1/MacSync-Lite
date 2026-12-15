@@ -1,24 +1,28 @@
-# MacSync-Lite v0.1.6 — Build 7 (candidata, non pubblicabile)
+# MacSync-Lite v0.1.6 — Build 7
 
-Prima fase correttiva dopo il collaudo operativo v0.1.5 del 15 dicembre 2026.
-- Azzeramento consentito dopo prova della terminazione di tutti i worker; nessuna modifica alle radici sincronizzate.
-- Scansione destinazione esplicita dopo lotto fermo: sostituzione atomica dello snapshot e del journal della coppia; nessuna pubblicazione temporanei, nessuna prova sorgente assegnata ai membri incerti.
-- Interfaccia: reset accessibile anche se l'inizializzazione fallisce, errore esplicito, niente sovrascrittura della diagnostica con messaggi di configurazione. Caricamento iniziale senza salvare prematuramente i riepiloghi.
-- Conferme normali raggruppate in un'unica transazione FULL per lotto, recupero interrotto ancora incrementale. Verifiche byte per byte e controlli di sicurezza preservati. Nuova fase e misure dei tempi di journal, trasferimento e verifica nel registro tecnico.
-- Validazione e benchmark rappresentativi ancora necessari; non pubblicare.
-- Le scansioni automatiche non scartano un lotto incerto: resta necessaria una scansione manuale esplicita o ripresa. Diagnostica esportabile dei tempi di preflight, Rclone, journal e verifica/pubblicazione. Benchmark sintetico da 100 file di dimensioni JPG/DNG/PSD, locale/SMB, con scala 500/1000 selezionabile.
+Aggiornamento correttivo per macOS 13 Ventura e successivi, Universal (Intel e Apple Silicon).
 
-- Analisi aggiuntiva del collaudo: la lentezza si concentra su una coppia con numerose cartelle, non sui file più grandi. Indice degli alias degli antenati APFS limitato alla fase copie: riuso solo con identità e timestamp completi del contenitore confermati da descriptor e percorso; controllo live del leaf, invalidazione a ogni variazione; nessun uso su SMB o nelle eliminazioni. Test dedicato con 2.500 cartelle e 100 accessi, collisione e sostituzione; contatori diagnostici esportabili. Validazione necessaria.
+## Prestazioni
+- Trasferimenti Rclone a lotti: conferme raggruppate in una sola transazione SQLite per lotto normale, senza rinunciare alle verifiche byte per byte.
+- Indice temporaneo delle cartelle antenate su APFS: riduce le enumerazioni ripetute durante le copie, mantenendo i controlli di identità e invalidazione a ogni variazione.
+- Registro con tempi separati di preparazione, trasferimento, journal e verifica/pubblicazione.
 
-## Validazione 10f6b2d8 (15 dicembre)
-Run 49600118742: local 47 effettivi/26 skip, SMB 43/43, upgrade 013/014, remount e package success; artifact 16910186799. 100 file / 555.745.280 byte: locale 31,324 s individuale / 4,053 s batch (7,73×); SMB loopback 62,751 / 29,068 s (2,16×). Indice APFS 2.500 cartelle/100 accessi: 2,011 s / 0,044 s, una lettura, 99 riusi. Misure laboratorio, non confronto diretto con v0.1.5.
-Aggiunti collaudi mirati di migrazione da v0.1.5 esatta con lotto persistente e avvio nativo del Model con impostazioni/riepiloghi e reset pianificato. Nuovo head ancora da validare; nessuna modifica al motore in questo passaggio.
+## Recupero e azzeramento
+- L'azzeramento dei dati è consentito quando tutti i worker risultano sicuramente terminati, anche dopo un trasferimento interrotto. Rimuove lo stato privato dell'applicazione, non gli archivi sorgente o destinazione.
+- Una scansione destinazione manuale può ricostruire lo snapshot dopo un lotto interrotto e fermo. Nessuna eliminazione di file temporanei non verificati; i worker non accertati continuano a bloccare le operazioni rischiose.
+- Le scansioni automatiche non scartano journal incerti.
+- Migliorato il caricamento all'avvio di configurazione e dati cumulativi, il riconoscimento delle cartelle e la diagnostica in caso di avvio non completato.
 
-## Pianificazione: nessun recupero automatico dopo spegnimento
-Le scadenze trascorse prima dell'avvio vengono saltate, non rese immediatamente eseguibili. Scansione: conserva intervallo di calendario dall'ultima scansione nota, selezionando la prossima scadenza futura. Sync: giorni/orari scelti, rispettando slot già consumati. Le catene persistenti scadute o interrotte sono bloccate e il solo slot originale viene consumato; le prenotazioni con scansione futura restano valide, inclusa la regola di coordinamento nello stesso giorno. Attesa connessione in sessione continua e completamento oltre mezzanotte invariati. Nuovi test unitari e avvio nativo. Nessuna pubblicazione prima del collaudo.
+## Pianificazione
+- Le scadenze saltate durante lo spegnimento o la chiusura dell'applicazione non vengono recuperate all'avvio.
+- Rimangono invariati giorni, orari e cadenza delle scansioni. Quando scansione destinazione e sincronizzazione sono previste nello stesso giorno, la sincronizzazione segue la scansione riuscita, senza duplicare lo slot originario.
+- Le catene scadute o interrotte non vengono rilanciate automaticamente all'avvio. Le prenotazioni ancora future rimangono valide.
 
-## Collo di bottiglia della CI
-49607986300 tentativi 1 e 2: locale superato, SMB cancellato prima dell'esecuzione (nessuno step o log disponibile), package saltato. Causa infrastrutturale esatta non confermata. Spostato SMB su runner macOS 15 Intel già utilizzato per i test locali; gli upgrade 0.1.3/4/5, che utilizzano solo volumi locali, sono ora un job autonomo. Il package richiede tutti e tre i job (local, upgrade, smb); i collaudi SMB reali e i benchmark fotografici restano obbligatori. Nessuna modifica alle sorgenti del motore o UI. Nuovo workflow da validare.
+## Compatibilità e collaudi
+- Migrazioni verificate dalle versioni 0.1.3, 0.1.4 e 0.1.5, compresi journal e archivi preservati dopo l'interruzione.
+- Test locali, SMB reale in laboratorio, rimontaggio, interfaccia nativa, pacchetto Universal e verifiche Sparkle superati nella validazione candidata [49669757684](https://github.com/Peppio1/MacSync-Lite/actions/runs/49669757684) e [UI 49607972891](https://github.com/Peppio1/MacSync-Lite/actions/runs/49607972891).
+- Benchmark sintetico su 100 file, 555.745.280 byte: circa 6,9–9,9 volte più rapido in locale e 1,9–2,5 volte su SMB loopback rispetto ai trasferimenti individuali nelle ultime prove. Non è un confronto diretto fra v0.1.5 e v0.1.6, né una misura sulla VPN o sugli archivi dell'utente.
+- L'applicazione è firmata ad hoc, non notarizzata; gli aggiornamenti Sparkle hanno firma indipendente. Le verifiche di laboratorio non sostituiscono il collaudo operativo.
 
-## Esito della separazione dei collaudi
-Run 49663684443: local success; upgrade success per 0.1.3, 0.1.4 e 0.1.5 esatte, marker seed/verify con lotto interrotto, worker incerto bloccato e archivi preservati. SMB Intel fallito nella preparazione Homebrew (timeout 8 min durante bootstrap CMake 4.5.1; nessun test SMB eseguito). Run 49600118742 prova che Samba 4.25.2 arm64_sequoia era installata come bottle su macos-15-arm64. Ripristinato il runner ARM soltanto per SMB, verifica preventiva bottle, limite installazione 15 min, job 55 min. Mantenuti upgrade indipendenti e package vincolato a tutti i gate; sorgenti/test immutati. Nuova CI da verificare.
+## Installazione
+Usare l'aggiornamento integrato o il DMG Universal della release ufficiale. Conservare configurazione e database esistenti: non eliminare manualmente il journal. Prima di attivare il mirroring automatico su archivi di produzione, verificare una sincronizzazione controllata e la correttezza dei percorsi.

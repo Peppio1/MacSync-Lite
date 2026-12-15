@@ -6,11 +6,9 @@ on:
       - 'README.md'
       - 'docs/**'
       - '.github/release-authorization.json'
-      - '.github/workflows/publish-lite.yml'
       - '.github/workflows/publish-lite-v*.yml'
       - '.github/workflows/transfer-supplement.yml'
       - '.github/workflows/original-ui-reference.yml'
-      - '.github/workflows/validate-lite.yml'
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
   pull_request:
