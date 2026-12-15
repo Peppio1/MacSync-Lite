@@ -55,6 +55,12 @@ public struct MirrorResult: Sendable, Equatable {
     public var batchTransferSeconds:TimeInterval=0
     public var batchJournalSeconds:TimeInterval=0
     public var batchVerificationSeconds:TimeInterval=0
+    public var ancestorIndexHits=0
+    public var ancestorIndexEnumerations=0
+    public var ancestorIndexSummary:String? {
+        guard ancestorIndexHits>0 || ancestorIndexEnumerations>0 else{return nil}
+        return "Indice antenati APFS: "+String(ancestorIndexHits)+" riusi, "+String(ancestorIndexEnumerations)+" letture cartelle"
+    }
     public var batchTimingSummary:String? {
         guard batchCount>0 else{return nil}
         return String(format:"Lotti %d — preflight %.2f s, Rclone %.2f s, journal %.2f s, verifica/pubblicazione %.2f s",batchCount,batchPreflightSeconds,batchTransferSeconds,batchJournalSeconds,batchVerificationSeconds)
@@ -223,7 +229,13 @@ func parentOf(_ path:String, root:URL, device:dev_t, requireValid:Bool=true, lit
         let s=try rawStat(parent)
         guard s.st_dev==device else { throw MountedCopyError.volumeChanged }
         let access=SafeParent(url:parent,name:part,device:device,stamp:try FileStamp(s))
-        guard let item=try access.item(literal:literal) else { return nil }
+        // Only expected, non-literal ancestors on a bound APFS copy
+        // volume may reuse a live-stamp-checked alias index.
+        let observed:FileStamp?
+        if !literal,expectedDirectory != nil,let index=LocalAncestorNameIndex.current,index.supports(device) {
+            observed=try index.item(access)
+        } else {observed=try access.item(literal:literal)}
+        guard let item=observed else { return nil }
         guard item.kind == .directory else { throw MountedCopyError.destinationConflict }
         if let expectedDirectory {
             guard let expected=expectedDirectory(prefix),item.sameObject(expected) else { throw MountedCopyError.destinationChanging }

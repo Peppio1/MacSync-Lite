@@ -950,6 +950,53 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testLocalAncestorIndexWideDirectoryInvalidation()throws {
+        try lab { l in
+            let fm=FileManager.default
+            guard try VolumeFingerprint.read(at:l.source).fileSystem=="apfs" else{
+                throw XCTSkip("APFS fixture required for local ancestor index")
+            }
+            for i in 0..<2500 {
+                try fm.createDirectory(at:l.source.appendingPathComponent(String(format:"Album %04d",i)),withIntermediateDirectories:false)
+            }
+            let folder=l.source.appendingPathComponent("Album 0000")
+            let expected=try FileStamp(rawStat(folder))
+            let device=try rawStat(l.source).st_dev
+            let path="Album 0000/photo.jpg"
+            let prior=LocalAncestorNameIndex.current
+            defer{LocalAncestorNameIndex.current=prior}
+            func lookup()throws->SafeParent? {
+                try parentOf(path,root:l.source,device:device,expectedDirectory:{_ in expected})
+            }
+            LocalAncestorNameIndex.current=nil
+            let uncachedStart=ProcessInfo.processInfo.systemUptime
+            for _ in 0..<100 {XCTAssertNotNil(try lookup())}
+            let uncached=ProcessInfo.processInfo.systemUptime-uncachedStart
+            let index=LocalAncestorNameIndex(devices:[device])
+            LocalAncestorNameIndex.current=index
+            let cachedStart=ProcessInfo.processInfo.systemUptime
+            for _ in 0..<100 {XCTAssertNotNil(try lookup())}
+            let cached=ProcessInfo.processInfo.systemUptime-cachedStart
+            XCTAssertEqual(index.enumerations,1)
+            XCTAssertEqual(index.hits,99)
+            // A Windows-equivalent sibling must invalidate the cache and
+            // remain a conflict, even though the expected object survives.
+            let alias=l.source.appendingPathComponent("Album 0000.")
+            try fm.createDirectory(at:alias,withIntermediateDirectories:false)
+            XCTAssertThrowsError(try lookup())
+            XCTAssertEqual(index.enumerations,2)
+            try fm.removeItem(at:alias)
+            XCTAssertNotNil(try lookup())
+            XCTAssertEqual(index.enumerations,3)
+            // A replaced ancestor may not be accepted just because the name
+            // is unchanged. Old identity remains authoritative.
+            try fm.moveItem(at:folder,to:l.source.appendingPathComponent("old-album"))
+            try fm.createDirectory(at:folder,withIntermediateDirectories:false)
+            XCTAssertThrowsError(try lookup())
+            print("LITE_V016_WIDE_APFS siblings=2500 checks=100 uncached_s=\(uncached) cached_s=\(cached) reads=1 hits=99 alias_invalidation=true replaced_identity_blocked=true")
+        }
+    }
+
     func testStoppedBatchAllowsReadOnlyAuditAndReset()throws {
         try lab { l in
             let fm=FileManager.default
@@ -1758,7 +1805,7 @@ final class TransferSupplementTests:XCTestCase {
                     XCTAssertEqual(result.copied,count)
                     XCTAssertEqual(result.errors,0)
                     XCTAssertEqual(result.batchCount>0,grouped)
-                    summary=result.batchTimingSummary ?? "individual"
+                    summary=[result.batchTimingSummary ?? "individual",result.ancestorIndexSummary ?? ""].joined(separator:" ")
                     for (path,_) in fixtures {
                         XCTAssertEqual(try Data(contentsOf:l.source.appendingPathComponent(path)),try Data(contentsOf:l.target.appendingPathComponent(path)))
                     }

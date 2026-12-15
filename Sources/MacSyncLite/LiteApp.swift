@@ -498,6 +498,7 @@ private final class Cancellation: @unchecked Sendable {
                         }
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
                         if let timing=value.batchTimingSummary {self.status+=" "+timing+"."}
+                        if let index=value.ancestorIndexSummary {self.status+=" "+index+"."}
                     }
                 case .failure(let error):
                     if !audit {self.lastSync=now;self.result=nil;self.archive.destinationCapacity=nil;self.saveArchive()}

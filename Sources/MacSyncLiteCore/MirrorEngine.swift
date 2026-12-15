@@ -1033,6 +1033,17 @@ public final class MirrorEngine {
         }
         report("Preparazione trasferimenti","",force:true)
         do {
+            // Only already-bound local APFS devices. The copy worker is
+            // synchronous, so the index is scoped to this thread and phase.
+            var indexDevices=Set<dev_t>()
+            for plan in plans {
+                if plan.pair.binding.source.volume.fileSystem=="apfs" {indexDevices.insert(plan.pair.sourceDevice)}
+                if plan.pair.binding.target.volume.fileSystem=="apfs" {indexDevices.insert(plan.pair.targetDevice)}
+            }
+            let nameIndex=LocalAncestorNameIndex(devices:indexDevices)
+            let priorIndex=LocalAncestorNameIndex.current
+            LocalAncestorNameIndex.current=nameIndex
+            defer {LocalAncestorNameIndex.current=priorIndex}
             // Across ALL mappings, publish new copies before any delete.
             // A move between source folders never deletes the old mirror
             // merely because the new mirror has not been processed yet.
@@ -1203,6 +1214,10 @@ public final class MirrorEngine {
                 report("Trasferimenti completati","",force:true)
                 plans[index]=plan
             }
+            // No cached directory names during any mirror deletion.
+            LocalAncestorNameIndex.current=priorIndex
+            result.ancestorIndexHits=nameIndex.hits
+            result.ancestorIndexEnumerations=nameIndex.enumerations
             // Preserve a previous copy if a potentially corresponding new
             // copy has not succeeded. Source inventories are authoritative;
             // unknown/missing inventories still require a conservative hold.
