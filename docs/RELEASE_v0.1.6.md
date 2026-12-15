@@ -16,3 +16,6 @@ Aggiunti collaudi mirati di migrazione da v0.1.5 esatta con lotto persistente e 
 
 ## Pianificazione: nessun recupero automatico dopo spegnimento
 Le scadenze trascorse prima dell'avvio vengono saltate, non rese immediatamente eseguibili. Scansione: conserva intervallo di calendario dall'ultima scansione nota, selezionando la prossima scadenza futura. Sync: giorni/orari scelti, rispettando slot già consumati. Le catene persistenti scadute o interrotte sono bloccate e il solo slot originale viene consumato; le prenotazioni con scansione futura restano valide, inclusa la regola di coordinamento nello stesso giorno. Attesa connessione in sessione continua e completamento oltre mezzanotte invariati. Nuovi test unitari e avvio nativo. Nessuna pubblicazione prima del collaudo.
+
+## Collo di bottiglia della CI
+49607986300 tentativi 1 e 2: locale superato, SMB cancellato prima dell'esecuzione (nessuno step o log disponibile), package saltato. Causa infrastrutturale esatta non confermata. Spostato SMB su runner macOS 15 Intel già utilizzato per i test locali; gli upgrade 0.1.3/4/5, che utilizzano solo volumi locali, sono ora un job autonomo. Il package richiede tutti e tre i job (local, upgrade, smb); i collaudi SMB reali e i benchmark fotografici restano obbligatori. Nessuna modifica alle sorgenti del motore o UI. Nuovo workflow da validare.

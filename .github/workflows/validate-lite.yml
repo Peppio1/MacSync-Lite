@@ -43,9 +43,80 @@ jobs:
           grep -F 'LITE_COORDINATED_CALENDAR same_day=true durable=true failure_blocked=true no_duplicate=true midnight=true' "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_COORDINATED_DISPATCH actual_policy=true earlier_later_equal=true offline_wait=true incomplete_independent=true no_duplicate=true' "$RUNNER_TEMP/lite-local.log"
           grep -F 'LITE_V016_NO_STARTUP_CATCHUP weekend=true daily=true multi_day=true weekly=true stale_chain_blocked=true future_chain_preserved=true' "$RUNNER_TEMP/lite-local.log"
+  # These upgrade fixtures use local volumes only. They are intentionally
+  # independent of the availability of the temporary Samba server.
+  upgrade:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned rclone for local upgrade fixtures
+        run: |
+          bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/lite-rclone"
+          echo "MACSYNC_LITE_TEST_RCLONE=$RUNNER_TEMP/lite-rclone/rclone" >> "$GITHUB_ENV"
+      - name: Validate direct upgrade from exact released v0.1.3 core
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version.XXXXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          old="$work/released"
+          git init --quiet "$old"
+          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git e7d60a8b66c87e04130690855309d92a8d501012
+          git -C "$old" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$old" rev-parse HEAD)" = e7d60a8b66c87e04130690855309d92a8d501012
+          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
+          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
+          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
+          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
+          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
+          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
+      - name: Validate direct upgrade from exact released v0.1.4 core
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-014.XXXXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          old="$work/released"
+          git init --quiet "$old"
+          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
+          git -C "$old" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$old" rev-parse HEAD)" = 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
+          # Reuse the same source and assertions on the exact v0.1.4 tag.
+          # Marker names are historical identifiers; the checkout is pinned above.
+          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
+          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
+          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
+          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
+          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
+          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
+          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
+      - name: Validate interrupted batch upgrade from exact released v0.1.5 core
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-015.XXXXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          old="$work/released"
+          git init --quiet "$old"
+          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git c7898c09e3b455654e20aa22c73ec3b3fbd12d12
+          git -C "$old" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$old" rev-parse HEAD)" = c7898c09e3b455654e20aa22c73ec3b3fbd12d12
+          cp Tests/MacSyncLiteCoreTests/Upgrade015RecoveryTests.swift "$old/Tests/MacSyncLiteCoreTests/"
+          export MACSYNC_015_FIXTURE="$work/fixture"
+          MACSYNC_015_STAGE=seed swift test --package-path "$old" --filter Upgrade015RecoveryTests 2>&1 | tee "$work/seed.log"
+          grep -F 'LITE_V016_UPGRADE_015 stage=seed stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/seed.log"
+          MACSYNC_015_STAGE=verify swift test --filter Upgrade015RecoveryTests 2>&1 | tee "$work/verify.log"
+          grep -F 'LITE_V016_UPGRADE_015 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
   smb:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: macos-15
+    # The ARM macOS queue cancelled two attempts before allocating a runner.
+    # Run the same genuine smbfs/Samba checks on Intel macOS 15 instead;
+    # neither the mount requirement nor the transfer assertions are relaxed.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       MACSYNC_LITE_REQUIRE_SMB: '1'
@@ -112,60 +183,8 @@ jobs:
           grep -F 'LITE_V015_BATCH_CANCEL_SMB partial_real_copy=true stopped_worker=true journal_preserved=true resume_without_recopy=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V015_BATCH_CROSS_PAIR_SMB old_mirror_preserved=true independent_copy=true conflict_preserved=true copy_before_delete=true no_recopy=true' "$RUNNER_TEMP/lite-smb.log"
           grep -F 'LITE_V015_BATCH_E2E_SMB files=24' "$RUNNER_TEMP/lite-smb.log"
-      - name: Validate direct upgrade from exact released v0.1.3 core
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version.XXXXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          old="$work/released"
-          git init --quiet "$old"
-          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git e7d60a8b66c87e04130690855309d92a8d501012
-          git -C "$old" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$old" rev-parse HEAD)" = e7d60a8b66c87e04130690855309d92a8d501012
-          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
-          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
-          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
-          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
-          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
-          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
-      - name: Validate direct upgrade from exact released v0.1.4 core
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-014.XXXXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          old="$work/released"
-          git init --quiet "$old"
-          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
-          git -C "$old" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$old" rev-parse HEAD)" = 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
-          # Reuse the same source and assertions on the exact v0.1.4 tag.
-          # Marker names are historical identifiers; the checkout is pinned above.
-          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
-          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
-          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
-          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
-          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
-          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
-      - name: Validate interrupted batch upgrade from exact released v0.1.5 core
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-015.XXXXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          old="$work/released"
-          git init --quiet "$old"
-          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git c7898c09e3b455654e20aa22c73ec3b3fbd12d12
-          git -C "$old" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$old" rev-parse HEAD)" = c7898c09e3b455654e20aa22c73ec3b3fbd12d12
-          cp Tests/MacSyncLiteCoreTests/Upgrade015RecoveryTests.swift "$old/Tests/MacSyncLiteCoreTests/"
-          export MACSYNC_015_FIXTURE="$work/fixture"
-          MACSYNC_015_STAGE=seed swift test --package-path "$old" --filter Upgrade015RecoveryTests 2>&1 | tee "$work/seed.log"
-          grep -F 'LITE_V016_UPGRADE_015 stage=seed stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/seed.log"
-          MACSYNC_015_STAGE=verify swift test --filter Upgrade015RecoveryTests 2>&1 | tee "$work/verify.log"
-          grep -F 'LITE_V016_UPGRADE_015 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
+          grep -F 'LITE_V016_PHOTO_BENCHMARK scope=local files=100' "$RUNNER_TEMP/lite-smb.log"
+          grep -F 'LITE_V016_PHOTO_BENCHMARK scope=smb files=100' "$RUNNER_TEMP/lite-smb.log"
       - name: Validate physical SMB unmount and remount separately
         # Run last: a failed mount must not turn later SMB tests into APFS
         # tests. A successful remount and original binding are still mandatory.
@@ -176,7 +195,7 @@ jobs:
       - if: always()
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
-    needs: [local,smb]
+    needs: [local,upgrade,smb]
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
