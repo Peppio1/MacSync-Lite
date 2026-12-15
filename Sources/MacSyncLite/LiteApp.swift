@@ -141,15 +141,17 @@ private final class Cancellation: @unchecked Sendable {
                 settings.auditEnabled=false
                 settings.calendarPlan=LiteCalendarPlan()
             }
+            let now=Date()
             if var cycle=settings.coordinatedCycle {
                 if settings.auditEnabled && settings.syncEnabled && plan.coordinatesSameDay {
-                    cycle.restoreAfterRestart()
+                    // A previously missed automatic occurrence must not
+                    // launch at login. Preserve only a genuinely future audit.
+                    cycle.restoreAfterRestart(at:now)
                     var cfg=settings;cfg.coordinatedCycle=cycle
                     if cycle.terminal {cfg.lastAutomaticSyncSlot=max(cfg.lastAutomaticSyncSlot ?? cycle.syncSlot,cycle.syncSlot)}
                     settings=cfg
                 } else {settings.coordinatedCycle=nil}
             }
-            let now=Date()
             refreshCalendar(now:now)
             refreshHealth(force:true)
             timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true){[weak self] _ in
@@ -991,6 +993,7 @@ private struct LiteFolderZone:View {
                 Divider()
                 Toggle("Coordina scansione destinazione e sincronizzazione",isOn:Binding(get:{model.plan.coordinatesSameDay},set:{v in model.changePlan{$0.coordinateSameDay=v}}))
                 Label("Nello stesso giorno: scansione destinazione, poi sincronizzazione immediata (scansione sorgenti e trasferimenti), indipendentemente dagli orari. Un errore o annullamento sospende il ciclo concatenato.",systemImage:"info.circle").font(.caption).foregroundStyle(.secondary)
+                Text("Le operazioni pianificate saltate mentre il Mac o l’app erano spenti non vengono recuperate all’avvio. Si riprende dalla prossima scadenza.").font(.caption).foregroundStyle(.secondary)
             }.disabled(locked)
             LitePanel("Avvio e background",icon:"power"){
                 Toggle("Avvia al login macOS",isOn:Binding(get:{login.enabled},set:{login.setEnabled($0)})).disabled(!login.isAvailable || locked)

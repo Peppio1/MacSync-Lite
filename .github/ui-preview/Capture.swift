@@ -114,6 +114,31 @@
                 }
             }
         }
+        // Simulate reopening after a weekend with a persisted, missed
+        // coordinated reservation and an old audit activity record.
+        let now=Date(),calendar=Calendar.current
+        guard let oldDay=calendar.date(byAdding:.day,value:-3,to:now) else{throw LiteError.blocked("Invalid startup date fixture")}
+        var scheduled=config
+        var plan=LiteCalendarPlan()
+        plan.weekdays=Set(1...7);plan.auditDays=1
+        scheduled.calendarPlan=plan
+        scheduled.auditEnabled=true;scheduled.syncEnabled=true
+        guard let old=plan.coordinatedCycle(auditDue:oldDay,consumed:nil,calendar:calendar) else{throw LiteError.blocked("Invalid old coordinated fixture")}
+        scheduled.coordinatedCycle=old
+        try JSONEncoder().encode(scheduled).write(to:state.appendingPathComponent("settings.json"))
+        let activity=[LiteCycleRecord(kind:"Scansione destinazione automatica",started:oldDay,finished:oldDay,level:"Completato",message:"Fixture",counts:nil)]
+        try JSONEncoder().encode(activity).write(to:state.appendingPathComponent("activity.json"))
+        do {
+            let actual=Model()
+            let deadline=Date().addingTimeInterval(10)
+            while actual.probeInFlight && Date()<deadline {RunLoop.main.run(until:Date().addingTimeInterval(0.05))}
+            guard actual.ready,actual.settings.coordinatedCycle?.phase == .blocked,
+                  actual.settings.lastAutomaticSyncSlot==old.syncSlot,
+                  actual.nextAudit.map({$0>now}) == true,
+                  actual.nextSync.map({$0>now}) == true,
+                  !actual.busy else{throw LiteError.blocked("Missed automatic chain replayed during startup")}
+        }
+        print("LITE_V016_UI_NO_STARTUP_CATCHUP old_chain_blocked=true next_audit_future=true next_sync_future=true")
         // Exercise the scheduled factory reset at the actual startup boundary.
         // No app termination or launch helper is needed in this harness.
         try LiteFactoryReset.schedule(in:state,configuredPaths:[pair.source,pair.destination])
