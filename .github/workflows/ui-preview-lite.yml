@@ -1,7 +1,7 @@
 name: MacSync-Lite native UI capture
 on:
   push:
-    branches: [main, v015-rclone-batch]
+    branches: [main, v015-rclone-batch, v016-recovery-performance]
     paths:
       - '.github/workflows/ui-preview-lite.yml'
       - '.github/ui-preview/**'
@@ -25,6 +25,7 @@ jobs:
       - name: Render actual production SwiftUI views in AppKit
         env:
           LITE_UI_CAPTURE_DIR: ${{ runner.temp }}/macsync-lite-ui
+          LITE_UI_TEST_STATE: ${{ runner.temp }}/macsync-lite-ui-startup/state
         shell: bash
         run: |
           set -euo pipefail
@@ -47,6 +48,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/MacSyncLite" 2>&1 | tee "$RUNNER_TEMP/lite-ui.log"
           grep -F 'LITE_NATIVE_UI_CAPTURE six_png=true exact_production_views=true test_fixtures=true' "$RUNNER_TEMP/lite-ui.log"
+          grep -F 'LITE_V016_UI_STARTUP settings_preserved=true health_ready=true totals_preserved=true reset_on_launch=true' "$RUNNER_TEMP/lite-ui.log"
           grep -F 'LITE_COORDINATED_NATIVE_LABELS audit=true awaiting_connections=true' "$RUNNER_TEMP/lite-ui.log"
           git restore -- Sources/MacSyncLite/LiteApp.swift
           git diff --exit-code
