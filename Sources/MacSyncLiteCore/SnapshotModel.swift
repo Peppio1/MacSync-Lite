@@ -50,6 +50,15 @@ public struct MirrorResult: Sendable, Equatable {
     public var renamed=0
     public var skippedUnstable=0
     public var recoveredOperations=0
+    public var batchCount=0
+    public var batchPreflightSeconds:TimeInterval=0
+    public var batchTransferSeconds:TimeInterval=0
+    public var batchJournalSeconds:TimeInterval=0
+    public var batchVerificationSeconds:TimeInterval=0
+    public var batchTimingSummary:String? {
+        guard batchCount>0 else{return nil}
+        return String(format:"Lotti %d — preflight %.2f s, Rclone %.2f s, journal %.2f s, verifica/pubblicazione %.2f s",batchCount,batchPreflightSeconds,batchTransferSeconds,batchJournalSeconds,batchVerificationSeconds)
+    }
     public var deferredDeletions=0
     public var errors=0
     public var skippedFailed=0

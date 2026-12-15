@@ -466,8 +466,8 @@ private final class Cancellation: @unchecked Sendable {
                 }
                 let value:MirrorResult
                 if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else if destinationOnly {value=try engine.scanDestinations(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else if audit {value=try engine.verifyArchive(selected,cancelled:flag.isCancelled,onProgress:observe)}
+                else if destinationOnly {value=try engine.scanDestinations(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
+                else if audit {value=try engine.verifyArchive(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
                 else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
@@ -497,6 +497,7 @@ private final class Cancellation: @unchecked Sendable {
                             self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese."
                         }
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
+                        if let timing=value.batchTimingSummary {self.status+=" "+timing+"."}
                     }
                 case .failure(let error):
                     if !audit {self.lastSync=now;self.result=nil;self.archive.destinationCapacity=nil;self.saveArchive()}

@@ -6,3 +6,4 @@ Prima fase correttiva dopo il collaudo operativo v0.1.5 del 15 dicembre 2026.
 - Interfaccia: reset accessibile anche se l'inizializzazione fallisce, errore esplicito, niente sovrascrittura della diagnostica con messaggi di configurazione. Caricamento iniziale senza salvare prematuramente i riepiloghi.
 - Conferme normali raggruppate in un'unica transazione FULL per lotto, recupero interrotto ancora incrementale. Verifiche byte per byte e controlli di sicurezza preservati. Nuova fase e misure dei tempi di journal, trasferimento e verifica nel registro tecnico.
 - Validazione e benchmark rappresentativi ancora necessari; non pubblicare.
+- Le scansioni automatiche non scartano un lotto incerto: resta necessaria una scansione manuale esplicita o ripresa. Diagnostica esportabile dei tempi di preflight, Rclone, journal e verifica/pubblicazione. Benchmark sintetico da 100 file di dimensioni JPG/DNG/PSD, locale/SMB, con scala 500/1000 selezionabile.

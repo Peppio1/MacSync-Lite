@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import SQLite3
+import Darwin
 @testable import MacSyncLiteCore
 
 /// Short supplementary regressions based on the original MacSync transfer tests.
@@ -975,6 +976,7 @@ final class TransferSupplementTests:XCTestCase {
             do {let db=try SnapshotDatabase(url);try db.markBatchQuiescent(l.pair.id)}
             do {
                 let e=try engine(l,.native)
+                XCTAssertThrowsError(try e.scanDestinations([l.pair],allowStoppedBatch:false))
                 XCTAssertThrowsError(try e.scanDestinations([l.pair],cancelled:{true}))
                 XCTAssertTrue(try SnapshotDatabase(url).hasActiveBatch())
                 _=try e.scanDestinations([l.pair])
@@ -1710,6 +1712,79 @@ final class TransferSupplementTests:XCTestCase {
             XCTAssertEqual(try sync(e,[l.pair]).copied,0)
             print("LITE_COORDINATED_SCAN_ORDER destination=true source_before_copy=true no_duplicate_scan=true rclone=true")
         }
+    }
+
+    // Realistic-size synthetic photo files, not user data. Default 100
+    // for the isolated CI; 500 and 1000 can be requested explicitly.
+    private func photoBenchmark(root:URL?,helper:URL)throws {
+        let countsText=ProcessInfo.processInfo.environment["MACSYNC_LITE_PHOTO_BENCHMARK_COUNTS"] ?? "100"
+        let counts=countsText.split(separator:",").compactMap{Int($0)}
+        guard !counts.isEmpty,counts.allSatisfy({[100,500,1000].contains($0)}) else {
+            throw LiteError.blocked("Invalid photo benchmark counts")
+        }
+        let mib=1_048_576
+        for count in counts {
+            let fixtures=(0..<count).map { i -> (String,Int) in
+                let ext=i%50==0 ? "psd":i%10==0 ? "dng":"jpg"
+                let bytes=(ext=="psd" ? 50:ext=="dng" ? 25:2+i%2)*mib
+                return (String(format:"Album %04d/Foto à %04d.%@",i/5,i,ext),bytes)
+            }
+            let bytes=fixtures.reduce(Int64(0)){$0+Int64($1.1)}
+            func measure(_ grouped:Bool)throws->(Double,String) {
+                var elapsed=0.0,summary=""
+                try lab(root){l in
+                    let sourceVolume=try VolumeFingerprint.read(at:l.source)
+                    let initial=try XCTUnwrap(DestinationCapacity.measure(root:l.source,volume:sourceVolume))
+                    guard initial.measuredFreeBytes>2*bytes+100_000_000 else{throw LiteError.blocked("Insufficient real disk space for photo fixture")}
+                    for (path,size) in fixtures {
+                        var data=Data(count:size)
+                        data.withUnsafeMutableBytes{(buffer:UnsafeMutableRawBufferPointer) in
+                            arc4random_buf(buffer.baseAddress!,buffer.count)
+                        }
+                        try write(data,path,under:l.source)
+                    }
+                    let e=try MirrorEngine(stateDirectory:l.state,transfer:.rclone(helper),minimumStableAge:0,enableRcloneBatches:grouped)
+                    _=try e.verifyArchive([l.pair])
+                    let volume=try VolumeFingerprint.read(at:l.target)
+                    if !volume.isNetworkVolume {
+                        let measured=try XCTUnwrap(DestinationCapacity.measure(root:l.target,volume:volume))
+                        guard measured.measuredFreeBytes>bytes+100_000_000 else{throw LiteError.blocked("Insufficient destination fixture space")}
+                        let budget=2*bytes+100_000_000
+                        try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3")).saveCapacities([DestinationCapacity(key:DestinationCapacity.key(for:volume),network:false,volume:"photo-fixture",totalBytes:budget,measuredFreeBytes:budget*9/10,estimatedFreeBytes:budget*9/10,measuredAt:Date())])
+                    }
+                    let started=ProcessInfo.processInfo.systemUptime
+                    let result=try e.synchronize([l.pair],mirrorEnabled:false)
+                    elapsed=ProcessInfo.processInfo.systemUptime-started
+                    XCTAssertEqual(result.copied,count)
+                    XCTAssertEqual(result.errors,0)
+                    XCTAssertEqual(result.batchCount>0,grouped)
+                    summary=result.batchTimingSummary ?? "individual"
+                    for (path,_) in fixtures {
+                        XCTAssertEqual(try Data(contentsOf:l.source.appendingPathComponent(path)),try Data(contentsOf:l.target.appendingPathComponent(path)))
+                    }
+                    XCTAssertFalse(try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3")).hasActiveBatch())
+                    XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+                }
+                return (elapsed,summary)
+            }
+            let single=try measure(false)
+            let grouped=try measure(true)
+            XCTAssertGreaterThan(single.0,0)
+            XCTAssertGreaterThan(grouped.0,0)
+            print("LITE_V016_PHOTO_BENCHMARK scope=\(root==nil ? "local":"smb") files=\(count) bytes=\(bytes) single_s=\(single.0) grouped_s=\(grouped.0) speedup=\(single.0/grouped.0) \(grouped.1)")
+        }
+    }
+
+    func testPhotoSizedLocalRcloneBenchmark()throws {
+        guard let executable=ProcessInfo.processInfo.environment["MACSYNC_LITE_TEST_RCLONE"] else {
+            if ProcessInfo.processInfo.environment["MACSYNC_LITE_REQUIRE_SMB"]=="1"{throw LiteError.blocked("Required pinned Rclone fixture absent")}
+            throw XCTSkip("Pinned Rclone fixture not requested")
+        }
+        try photoBenchmark(root:nil,helper:URL(fileURLWithPath:executable))
+    }
+    func testPhotoSizedSMBRcloneBenchmark()throws {
+        let (root,helper)=try smb()
+        try photoBenchmark(root:root,helper:helper)
     }
 
     func testLocalRcloneBatchEndToEndTiming()throws {

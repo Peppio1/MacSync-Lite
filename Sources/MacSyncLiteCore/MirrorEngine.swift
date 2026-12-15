@@ -33,7 +33,7 @@ public final class MirrorEngine {
         catch { operation.unlock();throw error }
     }
     private func requireQuiescent(allowBatchRecovery:Bool=false)throws{
-        if !allowBatchRecovery,try db.hasActiveBatch(){throw LiteError.blocked("Lotto interrotto ancora da riconciliare mediante sincronizzazione")}
+        if !allowBatchRecovery,try db.hasActiveBatch(){throw LiteError.blocked("Lotto interrotto ancora da riconciliare: eseguire una scansione destinazione manuale o riprendere la sincronizzazione")}
         try db.requireStoppedWorkers(currentBoot:bootSession)
     }
     private func check(_ pair:BoundPair,_ cancelled:()->Bool) throws {
@@ -135,9 +135,9 @@ public final class MirrorEngine {
         }
     }
     /// Full scheduled audit includes any independently configured side.
-    public func verifyArchive(_ configuration:[MirrorPair], cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
+    public func verifyArchive(_ configuration:[MirrorPair], allowStoppedBatch:Bool=true, cancelled:()->Bool={false}, onScan:(ScanSide)->Void={_ in}, onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        try requireQuiescent(allowBatchRecovery:true)
+        try requireQuiescent(allowBatchRecovery:allowStoppedBatch)
         return try inventoryDestinations(configuration,full:true,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
     }
     /// Read a single configured side without requiring the opposite side.
@@ -268,9 +268,9 @@ public final class MirrorEngine {
 
     /// Destination-only inventories ignore empty rows. Incomplete pairs
     /// contribute totals and capacity but never create a mirror baseline.
-    public func scanDestinations(_ configuration:[MirrorPair],cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
+    public func scanDestinations(_ configuration:[MirrorPair],allowStoppedBatch:Bool=true,cancelled:()->Bool={false},onScan:(ScanSide)->Void={_ in},onProgress:(LiteProgress)->Void={_ in})throws->MirrorResult {
         try acquire();defer{operation.unlock()}
-        try requireQuiescent(allowBatchRecovery:true)
+        try requireQuiescent(allowBatchRecovery:allowStoppedBatch)
         return try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
     }
 
@@ -1081,6 +1081,7 @@ public final class MirrorEngine {
                         }
                         // A failed read-only preflight falls back to the existing
                         // single-file path; no batch intent or mutation exists yet.
+                        let preflightStarted=ProcessInfo.processInfo.systemUptime
                         if records.count>=2,
                            let manifest=try? BatchPreflight.validate(records,pair:plan.pair,snapshot:plan.target,check:{try self.check(plan.pair,cancelled)}) {
                             diagnostics.removeAll(keepingCapacity:true)
@@ -1107,9 +1108,11 @@ public final class MirrorEngine {
                             capacities=try db.capacities()
                             let transferStarted=ProcessInfo.processInfo.systemUptime
                             var transferError:Error?
+                            var copyStarted:TimeInterval?
                             do {
                                 _=try BatchPreflight.validate(records,pair:plan.pair,snapshot:plan.target,check:{try self.check(plan.pair,cancelled)})
                                 if let workspace {try workspace.verify(check:{try self.check(plan.pair,cancelled)})}
+                                copyStarted=ProcessInfo.processInfo.systemUptime
                                 try batchEngine.copyNewBatch(manifest,sourceRoot:plan.pair.source,destinationRoot:workspace?.url ?? plan.pair.target,
                                     shouldContinue:{
                                         guard !cancelled(),(try? self.check(plan.pair,cancelled)) != nil else{return false}
@@ -1134,7 +1137,16 @@ public final class MirrorEngine {
                             let outcome=try BatchRecovery.reconcile(db:db,config:plan.config,pair:plan.pair,currentBoot:bootSession,
                                 cycle:cycle,normalCompletion:transferError==nil,cancelled:cancelled,check:{try self.check(plan.pair,cancelled)})
                             let verifiedAt=ProcessInfo.processInfo.systemUptime
-                            let timing=String(format:"journal=%.3fs trasferimento=%.3fs verifica=%.3fs",transferStarted-journalStarted,transferredAt-transferStarted,verifiedAt-verifyStarted)
+                            let preflightSeconds=journalStarted-preflightStarted+(copyStarted ?? transferredAt)-transferStarted
+                            let transferSeconds=copyStarted.map{transferredAt-$0} ?? 0
+                            let journalSeconds=transferStarted-journalStarted+verifyStarted-transferredAt
+                            let verificationSeconds=max(0,verifiedAt-verifyStarted-outcome.commitSeconds)
+                            result.batchCount+=1
+                            result.batchPreflightSeconds+=preflightSeconds
+                            result.batchTransferSeconds+=transferSeconds
+                            result.batchJournalSeconds+=journalSeconds+outcome.commitSeconds
+                            result.batchVerificationSeconds+=verificationSeconds
+                            let timing=String(format:"preflight=%.3fs rclone=%.3fs journal=%.3fs verifica=%.3fs",preflightSeconds,transferSeconds,journalSeconds+outcome.commitSeconds,verificationSeconds)
                             for record in records {
                                 consumedBatchPaths.insert(record.path);completed+=1
                                 if let entry=outcome.confirmed[record.path] {
