@@ -247,6 +247,13 @@ private final class Cancellation: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath:url.path,isDirectory:&directory),directory.boolValue else {
             status="Selezionare una cartella disponibile.";return
         }
+        let selectedPath=url.resolvingSymlinksInPath().path
+        let current=settings.pairs[i]
+        // A repeated selection must not detach the journal from its mapping.
+        if selectedPath.utf8.elementsEqual((source ? current.source:current.destination).utf8) {
+            status="Percorso già configurato. Per sostituire il volume rimuovere prima il percorso."
+            return
+        }
         // Capture the real destination identity while the selected volume is available.
         if !source {
             let path=url.resolvingSymlinksInPath().path
@@ -468,8 +475,8 @@ private final class Cancellation: @unchecked Sendable {
                 }
                 let value:MirrorResult
                 if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else if destinationOnly {value=try engine.scanDestinations(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
-                else if audit {value=try engine.verifyArchive(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
+                else if destinationOnly {value=try engine.scanDestinations(selected,allowStoppedBatch:true,cancelled:flag.isCancelled,onProgress:observe)}
+                else if audit {value=try engine.verifyArchive(selected,allowStoppedBatch:true,cancelled:flag.isCancelled,onProgress:observe)}
                 else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}

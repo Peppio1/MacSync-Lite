@@ -184,20 +184,47 @@ final class SnapshotDatabase {
         }
         return SavedPair(binding:header.0,dirty:header.1,verifiedAt:header.2,entries:entries)
     }
-    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry],stoppedBatchBoot:String?=nil,allowStoppedBatch:Bool=false)throws {
+    func retiredBatches(matching binding:PairBinding,excluding configured:Set<UUID>)throws->[UUID] {
+        guard try hasActiveBatch() else{return []}
+        var ids=[UUID]()
+        for row in try pending() where !configured.contains(row.pair) {
+            guard try !batch(row.pair).isEmpty,let old=try self.binding(row.pair),
+                  old==binding,old.sourcePath.utf8.elementsEqual(binding.sourcePath.utf8),
+                  old.targetPath.utf8.elementsEqual(binding.targetPath.utf8),
+                  try deferred(row.pair).isEmpty else{continue}
+            ids.append(row.pair)
+        }
+        return ids
+    }
+    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry],stoppedBatchBoot:String?=nil,allowStoppedBatch:Bool=false,retired:[UUID]=[])throws {
         batchAliases.removeValue(forKey:id)
         try transaction {
-            let outstanding=try batch(id)
-            if !outstanding.isEmpty {
+            var unconfirmed=Set<String>()
+            for owner in [id]+retired {
+                let outstanding=try batch(owner)
+                if owner==id && outstanding.isEmpty {continue}
                 // A complete, explicit destination inventory may supersede
                 // a stopped batch. Never publish staged content or grant
                 // a source proof for a member merely observed in the scan.
-                guard allowStoppedBatch,try self.binding(id)==binding,
-                      try isDirty(id)==true,try pending(id)==outstanding.first,
-                      outstanding.allSatisfy({$0.safeToInspect(currentBoot:stoppedBatchBoot)}),
-                      outstanding.allSatisfy({entries[$0.path]?.sourceProof==nil})
+                guard allowStoppedBatch,!outstanding.isEmpty,try self.binding(owner)==binding,
+                      try isDirty(owner)==true,try pending(owner)==outstanding.first,
+                      outstanding.allSatisfy({$0.safeToInspect(currentBoot:stoppedBatchBoot)})
                 else{throw LiteError.blocked("Lotto precedente ancora in verifica")}
-                try storeBatch(id,[])
+                unconfirmed.formUnion(outstanding.map{WindowsPathSafety.comparisonFold($0.path)})
+                if owner==id {
+                    guard outstanding.allSatisfy({entries[$0.path]?.sourceProof==nil}) else{
+                        throw LiteError.blocked("Conferma lotto senza verifica")
+                    }
+                    try storeBatch(id,[])
+                } else {
+                    guard try deferred(owner).isEmpty else{throw failure()}
+                    // Cascade only the obsolete snapshot and its stopped journal.
+                    try statement("DELETE FROM lite_pair WHERE id=?"){s in
+                        try bind(owner.uuidString,1,s);try done(s)
+                        guard sqlite3_changes(db)==1 else{throw failure()}
+                    }
+                    batchAliases.removeValue(forKey:owner)
+                }
             }
             try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(binding),2,s)
@@ -210,7 +237,10 @@ final class SnapshotDatabase {
             try statement("INSERT INTO lite_entry VALUES(?,?,?)"){s in
                 let encoder=JSONEncoder()
                 for (path,entry) in entries {
-                    try bind(id.uuidString,1,s);try bind(path,2,s);try bind(encoder.encode(entry),3,s);try done(s)
+                    try bind(id.uuidString,1,s);try bind(path,2,s)
+                    let saved = !unconfirmed.isEmpty && unconfirmed.contains(WindowsPathSafety.comparisonFold(path))
+                        ? SnapshotEntry(target:entry.target,sourceProof:nil) : entry
+                    try bind(encoder.encode(saved),3,s);try done(s)
                     guard sqlite3_reset(s)==SQLITE_OK,sqlite3_clear_bindings(s)==SQLITE_OK else { throw failure() }
                 }
             }

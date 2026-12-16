@@ -997,6 +997,47 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testRetiredBatchRequiresSameRootsAndCompleteScan()throws {
+        try lab { l in
+            let names=["one.jpg","two.jpg"]
+            for name in names {try write(Data([1,2]),name,under:l.source)}
+            let e=try engine(l,.native)
+            _=try e.verifyArchive([l.pair])
+            try localFixtureBudget(l)
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let intents=try names.map{path in
+                MutationIntent(pair:l.pair.id,path:path,kind:.copy,previous:nil,
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent(path))),
+                    sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+            }
+            try db.beginNewFileBatch(intents)
+            let next=MirrorPair(source:l.source.path,destination:l.target.path)
+            XCTAssertThrowsError(try e.scanDestinations([next]))
+            try db.markBatchQuiescent(l.pair.id)
+            let other=l.base.appendingPathComponent("other")
+            try FileManager.default.createDirectory(at:other,withIntermediateDirectories:true)
+            let unrelated=MirrorPair(source:l.source.path,destination:other.path)
+            _=try e.scanDestinations([unrelated])
+            XCTAssertTrue(try db.hasActiveBatch())
+            var scanning=false
+            XCTAssertThrowsError(try e.synchronize([next],mirrorEnabled:true,
+                cancelled:{scanning},onScan:{if $0 == .destination {scanning=true}}))
+            XCTAssertTrue(scanning)
+            XCTAssertTrue(try db.hasActiveBatch())
+            try FileManager.default.copyItem(at:l.source.appendingPathComponent(names[0]),
+                                             to:l.target.appendingPathComponent(names[0]))
+            _=try e.scanDestinations([next])
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertNil(try db.read(l.pair.id))
+            let saved=try XCTUnwrap(db.read(next.id))
+            XCTAssertNotNil(saved.entries[names[0]])
+            XCTAssertNil(saved.entries[names[0]]?.sourceProof)
+            try localFixtureBudget(l)
+            XCTAssertEqual(try sync(e,[next]).copied,2)
+            XCTAssertEqual(try sync(e,[next]).copied,0)
+        }
+    }
+
     func testStoppedBatchAllowsReadOnlyAuditAndReset()throws {
         try lab { l in
             let fm=FileManager.default

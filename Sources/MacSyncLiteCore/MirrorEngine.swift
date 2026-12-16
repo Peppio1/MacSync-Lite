@@ -188,6 +188,7 @@ public final class MirrorEngine {
         var measurements:[(URL,DirectoryBinding)]=[]
         for (config,pair) in bound {
             let previous=try read(config,pair)
+            let retired=try db.retiredBatches(matching:pair.binding,excluding:Set(configuration.map(\.id)))
             let stoppedPaths=Set(try db.batch(config.id).map(\.path))
             let source=allSource ? try scan(pair,.source,cancelled,onScan,onProgress):[:]
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
@@ -204,7 +205,8 @@ public final class MirrorEngine {
                 rows[path]=SnapshotEntry(target:actual,sourceProof:stoppedPaths.contains(path) ? nil:proof)
             }
             try check(pair,cancelled)
-            try db.replace(config.id,binding:pair.binding,entries:rows,stoppedBatchBoot:bootSession,allowStoppedBatch:true)
+            try db.replace(config.id,binding:pair.binding,entries:rows,stoppedBatchBoot:bootSession,allowStoppedBatch:true,retired:retired)
+            if !retired.isEmpty {try db.log(config.id,"recupero automatico","Lotti di configurazioni precedenti riconciliati: \(retired.count)")}
             try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
             measurements.append((pair.target,pair.binding.target))
         }
@@ -852,6 +854,15 @@ public final class MirrorEngine {
                 }
                 eligible=available.isEmpty ? []:try pairs(available)
             } else {eligible=try pairs(configuration)}
+            // One corrective inventory before planning any writes. Keep ordinary
+            // same-ID recovery on its content-verifying, incremental path.
+            if try db.hasActiveBatch(),eligible.count==configuration.count,
+               try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
+               try eligible.contains(where:{try !db.retiredBatches(matching:$0.1.binding,excluding:Set(configuration.map(\.id))).isEmpty}) {
+                onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
+                _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+                capacities=try db.capacities()
+            }
             for (config,pair) in eligible {
                 activeSource=pair.source.path;activeTarget=pair.target.path
                 // SMB requires direct Rclone for every mutation. No native fallback,
@@ -893,6 +904,13 @@ public final class MirrorEngine {
             // must not authorize deletions elsewhere, even with continuation.
             if try db.hasActiveBatch(){
                 guard continueOnError else{throw LiteError.blocked("Lotto pendente su coppia non riconciliata")}
+                if allPlansComplete {
+                    result.errors+=1
+                    if let cycle {
+                        try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:"",destinationRoot:"",
+                            message:"Cancellazioni sospese per un lotto di una coppia non riconciliata. Verificare le cartelle originali ed eseguire una scansione destinazione."))
+                    }
+                }
                 allPlansComplete=false
             }
             // Simulate the real execution order before any server mutation.
