@@ -575,7 +575,9 @@ private struct LiteCounts:Codable,Equatable {
     var renamed:Int
     var skipped:Int
     var errors:Int?
-    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors}
+    var deferredDeletions:Int?
+    var recoveredOperations:Int?
+    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors;deferredDeletions=r.deferredDeletions;recoveredOperations=r.recoveredOperations}
 }
 private struct LiteCycleRecord:Codable,Identifiable,Equatable {
     var id=UUID()
@@ -1088,7 +1090,7 @@ private struct LiteFolderZone:View {
                     HStack(alignment:.top,spacing:10){
                         Text(liteDate(r.finished)).font(.caption).frame(width:146,alignment:.leading)
                         statusLabel(r.level).frame(width:90,alignment:.leading)
-                        VStack(alignment:.leading,spacing:4){Text(r.kind).fontWeight(.semibold);Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled);if let c=r.counts,r.kind=="Sincronizzazione"{Text("\(c.copied) copie · \(c.directories) cartelle · \(c.deleted) eliminati · \(c.renamed) rettificati · \(c.skipped) saltati").font(.caption)}}
+                        VStack(alignment:.leading,spacing:4){Text(r.kind).fontWeight(.semibold);Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled);if let c=r.counts,r.kind=="Sincronizzazione"{Text("\(c.copied) copie · \(c.directories) cartelle · \(c.deleted) eliminati · \(c.renamed) rettificati · \(c.skipped) saltati").font(.caption);if let deferred=c.deferredDeletions,let recovered=c.recoveredOperations{Text("\(deferred) cancellazioni sospese · \(recovered) operazioni recuperate").font(.caption).foregroundStyle(.secondary)}}}
                         Spacer()
                         if r.kind=="Sincronizzazione" {Button("Dettagli…"){selectedMetric=LiteDetailRequest(cycle:r,kind:.new)}.controlSize(.small)}
                     }
