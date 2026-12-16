@@ -1273,9 +1273,15 @@ public final class MirrorEngine {
                                 pendingProofs.insert("\(stamp.inode):\(stamp.birthSec):\(stamp.birthNS)")
                             }
                         } else {
-                            // A deferred prior copy whose source has since
-                            // vanished is unresolved, not evidence of a move.
-                            unknownDependencies=true
+                            // A stopped deletion is not an unfinished copy.
+                            // Its own path and ancestors remain protected by
+                            // heldPaths. Only exclude it from the global move
+                            // gate when the journal explicitly proves its kind.
+                            let isolated=try db.deferred(plan.config.id).filter{related($0.path,path)}
+                            let deletionOnly = !plan.incompleteCopies.contains(path)
+                                && !isolated.isEmpty
+                                && isolated.allSatisfy{$0.kind == .delete && $0.quiescent}
+                            if !deletionOnly {unknownDependencies=true}
                         }
                     }
                 }
