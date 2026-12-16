@@ -1260,6 +1260,7 @@ public final class MirrorEngine {
             if continueOnError {
                 for plan in plans {
                     let uncertain=plan.incompleteCopies.union(plan.heldPaths)
+                    let deferredIntents=uncertain.isEmpty ? [] : try db.deferred(plan.config.id)
                     for path in uncertain {
                         if let stamp=plan.source[path],stamp.kind == .file {
                             pendingSizes.insert(stamp.size)
@@ -1277,10 +1278,10 @@ public final class MirrorEngine {
                             // Its own path and ancestors remain protected by
                             // heldPaths. Only exclude it from the global move
                             // gate when the journal explicitly proves its kind.
-                            let isolated=try db.deferred(plan.config.id).filter{related($0.path,path)}
-                            let deletionOnly = !plan.incompleteCopies.contains(path)
-                                && !isolated.isEmpty
-                                && isolated.allSatisfy{$0.kind == .delete && $0.quiescent}
+                            let isolated=deferredIntents.filter{related($0.path,path)}
+                            let deletionOnly = !plan.incompleteCopies.contains(where:{related($0,path)})
+                                && isolated.contains(where:{WindowsPathSafety.comparisonFold($0.path)==WindowsPathSafety.comparisonFold(path)})
+                                && isolated.allSatisfy{$0.kind == .delete && $0.safeToInspect(currentBoot:bootSession)}
                             if !deletionOnly {unknownDependencies=true}
                         }
                     }

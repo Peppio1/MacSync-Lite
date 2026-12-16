@@ -85,6 +85,44 @@ final class SnapshotMirrorTests:XCTestCase {
         }
     }
 
+    func testFreshInventoryReplansDeferredCopyAndMirrorConverges()throws {
+        try lab { l in
+            try write("original","keep.jpg",l.source)
+            try write("obsolete","obsolete.jpg",l.source)
+            do {
+                let e=try engine(l)
+                _=try e.verifyArchive([l.pair])
+                _=try e.synchronize([l.pair],mirrorEnabled:false)
+            }
+            let dbURL=l.state.appendingPathComponent("snapshot.sqlite3")
+            do {
+                let db=try SnapshotDatabase(dbURL)
+                let saved=try XCTUnwrap(db.read(l.pair.id))
+                let intent=MutationIntent(pair:l.pair.id,path:"keep.jpg",kind:.copy,
+                    previous:try XCTUnwrap(saved.entries["keep.jpg"]),
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent("keep.jpg"))),
+                    sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+                try db.beginMutation(intent)
+                try db.markQuiescent(l.pair.id)
+                try db.deferPending(l.pair.id)
+            }
+            try write("new source contents","keep.jpg",l.source)
+            try write("divergent target","keep.jpg",l.target)
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("obsolete.jpg"))
+            let e=try engine(l)
+            _=try e.scanDestinations([l.pair])
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(result.deferredDeletions,0)
+            XCTAssertEqual(try read("keep.jpg",l.target),"new source contents")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("obsolete.jpg").path))
+            let again=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(again.copied,0)
+            XCTAssertEqual(again.deleted,0)
+            XCTAssertEqual(again.errors,0)
+        }
+    }
+
     private func persistentScenario(_ l:Lab,transfer:StageTransferEngine)throws {
         try write("initial","existing.jpg",l.source)
         try write("old","obsolete/old.jpg",l.target)
