@@ -425,6 +425,14 @@ public final class MirrorEngine {
         if actual==pending.previous?.target {
             // Previous state still intact (including a new path still absent).
             // Retry from the fresh plan, not from stale operations.
+        } else if pending.kind == .copy,actual==nil,pending.previous?.target.kind == .file,
+                  let expected=pending.source,expected.kind == .file,
+                  let source=try parentOf(pending.originalSourcePath ?? path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}),
+                  try source.item()==expected {
+            // The old destination vanished during replacement. The parent and
+            // absence are checked again below. Plan a fresh exclusive copy.
+            entry=nil
+            message="Destinazione mancante confermata, copia da ripianificare"
         } else if pending.kind == .delete,actual==nil,pending.previous != nil {
             entry=nil;event = .deleted;message="Recupero: cancellazione già confermata"
         } else if pending.kind == .delete,actual != nil {

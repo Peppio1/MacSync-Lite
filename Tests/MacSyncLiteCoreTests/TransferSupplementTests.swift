@@ -997,6 +997,31 @@ final class TransferSupplementTests:XCTestCase {
         }
     }
 
+    func testMissingTargetDuringReplacementReplansExclusiveCopy()throws {
+        try lab { l in
+            let name="updated.jpg",data=Data([1,2,3])
+            try write(data,name,under:l.source)
+            try write(Data([0]),name,under:l.target)
+            let e=try engine(l,.native)
+            _=try e.verifyArchive([l.pair])
+            try localFixtureBudget(l)
+            let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+            let old=try XCTUnwrap(db.read(l.pair.id)?.entries[name])
+            let intent=MutationIntent(pair:l.pair.id,path:name,kind:.copy,previous:old,
+                source:try FileStamp(rawStat(l.source.appendingPathComponent(name))),
+                sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+            try db.beginMutation(intent)
+            try FileManager.default.removeItem(at:l.target.appendingPathComponent(name))
+            try db.markQuiescent(l.pair.id)
+            let delta=try sync(e,[l.pair])
+            XCTAssertEqual(delta.newFiles,1)
+            XCTAssertEqual(delta.errors,0)
+            XCTAssertEqual(try Data(contentsOf:l.target.appendingPathComponent(name)),data)
+            XCTAssertNil(try db.pending(l.pair.id))
+            XCTAssertEqual(try sync(e,[l.pair]).copied,0)
+        }
+    }
+
     func testRetiredBatchRequiresSameRootsAndCompleteScan()throws {
         try lab { l in
             let names=["one.jpg","two.jpg"]
@@ -1035,6 +1060,26 @@ final class TransferSupplementTests:XCTestCase {
             try localFixtureBudget(l)
             XCTAssertEqual(try sync(e,[next]).copied,2)
             XCTAssertEqual(try sync(e,[next]).copied,0)
+
+            // An automatic cycle can finish recovery without a manual scan.
+            let more=try ["c.jpg","d.jpg"].map{path -> MutationIntent in
+                try write(Data([4]),path,under:l.source)
+                let stamp=try FileStamp(rawStat(l.source.appendingPathComponent(path)))
+                try FileManager.default.removeItem(at:l.source.appendingPathComponent(path))
+                return MutationIntent(pair:next.id,path:path,kind:.copy,previous:nil,
+                    source:stamp,sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+            }
+            try db.beginNewFileBatch(more)
+            try db.markBatchQuiescent(next.id)
+            let finalPair=MirrorPair(source:l.source.path,destination:l.target.path)
+            var scans=0
+            let result=try e.synchronize([finalPair],mirrorEnabled:false,continueOnError:true,
+                onScan:{if $0 == .destination {scans+=1}})
+            XCTAssertEqual(scans,1)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(result.deleted,0)
+            XCTAssertFalse(try db.hasActiveBatch())
+            XCTAssertEqual(try sync(e,[finalPair]).copied,0)
         }
     }
 
