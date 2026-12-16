@@ -501,9 +501,9 @@ private final class Cancellation: @unchecked Sendable {
                         }
                         if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows}
                         self.saveArchive()
-                        self.status=value.skippedUnstable>0 ? "Copie completate; file in modifica rimandati e cancellazioni sospese." : "Sincronizzazione completata."
-                        if value.errors>0 || value.skippedFailed>0 || value.deferredDeletions>0 {
-                            self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese."
+                        self.status="Sincronizzazione completata."
+                        if value.errors>0 || value.skippedUnstable>0 || value.skippedFailed>0 || value.deferredDeletions>0 {
+                            self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedUnstable) file in modifica, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese (possono essere incluse nelle operazioni rimandate)."
                         }
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
                         if let timing=value.batchTimingSummary {self.status+=" "+timing+"."}
@@ -577,7 +577,9 @@ private struct LiteCounts:Codable,Equatable {
     var errors:Int?
     var deferredDeletions:Int?
     var recoveredOperations:Int?
-    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors;deferredDeletions=r.deferredDeletions;recoveredOperations=r.recoveredOperations}
+    var unstableFiles:Int?
+    var deferredOperations:Int?
+    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors;deferredDeletions=r.deferredDeletions;recoveredOperations=r.recoveredOperations;unstableFiles=r.skippedUnstable;deferredOperations=r.skippedFailed}
 }
 private struct LiteCycleRecord:Codable,Identifiable,Equatable {
     var id=UUID()
@@ -817,6 +819,23 @@ private struct LiteFolderZone:View {
                     metric("Rettificati",c?.renamed,"pencil",MacSyncColors.blue(scheme))
                     metric("Saltati",c?.skipped,"forward.end",Color.purple)
                     metric("Errori",c?.errors ?? model.lastCycle.map{$0.level=="Errore" ? 1:0},"exclamationmark.triangle",MacSyncColors.red(scheme))
+                }
+                if let c {
+                    HStack(spacing:12){
+                        if let deferred=c.deferredDeletions {
+                            Label("\(deferred) cancellazioni sospese",systemImage:"shield").foregroundStyle(deferred>0 ? Color.orange : Color.secondary)
+                        }
+                        if let recovered=c.recoveredOperations {
+                            Label("\(recovered) operazioni recuperate",systemImage:"arrow.clockwise").foregroundStyle(recovered>0 ? MacSyncColors.green(scheme) : Color.secondary)
+                        }
+                        Spacer()
+                    }.font(.caption)
+                    if let unstable=c.unstableFiles,let failed=c.deferredOperations {
+                        Text("File in modifica: \(unstable) · Altre operazioni rimandate: \(failed)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if let cycle=model.lastCycle,cycle.level != "Completato" {
+                    Text(cycle.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
             LitePanel("Cartelle",icon:"folder",compact:true){
