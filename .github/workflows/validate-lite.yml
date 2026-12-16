@@ -19,6 +19,14 @@ on:
         description: Run full release validation (upgrade, SMB and package)
         type: boolean
         default: true
+      smb_only:
+        description: Run only genuine SMB validation on ARM64 (not a release gate)
+        type: boolean
+        default: false
+      upgrade_only:
+        description: Run local v0.1.6 upgrade independently (not a release gate)
+        type: boolean
+        default: false
       internal_package:
         description: Build an internal package during a local-only manual run
         type: boolean
@@ -29,13 +37,13 @@ on:
         options: [macos-15, macos-26]
         default: macos-15
 concurrency:
-  group: lite-validation-${{ github.ref }}
+  group: lite-validation-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.smb_only && 'smb-only' || github.event_name == 'workflow_dispatch' && inputs.upgrade_only && 'upgrade-only' || 'standard' }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   local:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: (github.event_name != 'workflow_dispatch' || !inputs.smb_only && !inputs.upgrade_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -58,7 +66,7 @@ jobs:
   # These upgrade fixtures use local volumes only. They are intentionally
   # independent of the availability of the temporary Samba server.
   upgrade:
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_validation)
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.full_validation || inputs.upgrade_only) && !inputs.smb_only)
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -87,7 +95,7 @@ jobs:
           grep -F 'LITE_V017_UPGRADE_016 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
   smb:
     # Routine PRs use local validation; main and explicit full runs require SMB.
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_validation)
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.full_validation || inputs.smb_only) && !inputs.upgrade_only)
     # Standard ARM runners only; select the other image on manual dispatch
     # if queue assignment expires. Preserve the same mandatory SMB checks.
     runs-on: ${{ inputs.smb_runner || 'macos-15' }}
