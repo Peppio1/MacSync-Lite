@@ -1139,7 +1139,7 @@ private struct LiteFolderZone:View {
                     if record.kind=="Sincronizzazione" {
                         do {
                             try LiteLogExport.details(stateDirectory:directory,cycle:record.id){event in
-                                let level=event.kind == .error ? "Errore":event.kind == .skipped ? "Avviso":"Completato"
+                                let level=LiteLogExport.severity(event)
                                 try write([formatter.string(from:event.at),level,event.kind.title,event.message,record.id.uuidString,"Dettaglio",event.path,event.sourceRoot,event.destinationRoot,event.renamedPath ?? "",event.bytes.map{String($0)} ?? "",event.sourceRelativePath ?? event.path])
                             }
                         } catch {

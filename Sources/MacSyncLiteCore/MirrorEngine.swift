@@ -597,7 +597,7 @@ public final class MirrorEngine {
         }
         // Conservative initial threshold: no unattended empty-root or mass purge.
         if mirrorEnabled && protection.blocks(sourceCount:source.count,targetCount:target.count,deletions:deletes.count) {
-            let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count)"
+            let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count); sorgente=\(source.count); soglia assoluta=\(protection.protectAbsolute ? String(protection.absoluteLimit) : "disattivata"); soglia percentuale=\(protection.protectFraction ? String(protection.percentLimit) : "disattivata"); minimo=\(protection.minimumFractionCount); protezione sorgente vuota=\(protection.protectEmptySource)"
             if !continueOnError {throw LiteError.blocked(message+". Nessuna scrittura sul server per questo ciclo.")}
             result.deferredDeletions+=deletes.count
             if let cycle {
@@ -874,6 +874,7 @@ public final class MirrorEngine {
                try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
                try eligible.contains(where:{try !db.retiredBatches(matching:$0.1.binding,excluding:Set(configuration.map(\.id))).isEmpty}) {
                 onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
+                if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",message:"[RECOVERY_RETIRED_BATCH] Scansione correttiva: lotto di configurazione precedente"))}
                 _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
                 capacities=try db.capacities()
             }
