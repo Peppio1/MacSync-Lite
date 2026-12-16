@@ -16,9 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       full_validation:
-        description: Include mandatory SMB release validation
+        description: Run full release validation (upgrade, SMB and package)
         type: boolean
         default: true
+      internal_package:
+        description: Build an internal package during a local-only manual run
+        type: boolean
+        default: false
       smb_runner:
         description: Standard ARM64 runner for genuine SMB validation
         type: choice
@@ -54,7 +58,7 @@ jobs:
   # These upgrade fixtures use local volumes only. They are intentionally
   # independent of the availability of the temporary Samba server.
   upgrade:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_validation)
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -217,9 +221,9 @@ jobs:
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
     needs: [local,upgrade,smb]
-    # Internal artifacts are permitted without SMB; publication still requires
-    # all four jobs to succeed on the exact same main revision.
-    if: ${{ !cancelled() && needs.local.result == 'success' && needs.upgrade.result == 'success' && (needs.smb.result == 'success' || (needs.smb.result == 'skipped' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.full_validation)))) }}
+    # Routine PRs only compile and run local regressions. Internal packaging
+    # is opt-in; release packaging still requires both full validation jobs.
+    if: ${{ !cancelled() && needs.local.result == 'success' && ((needs.upgrade.result == 'success' && needs.smb.result == 'success') || (github.event_name == 'workflow_dispatch' && !inputs.full_validation && inputs.internal_package && needs.upgrade.result == 'skipped' && needs.smb.result == 'skipped')) }}
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
