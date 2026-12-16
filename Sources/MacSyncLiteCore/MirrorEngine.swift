@@ -597,7 +597,12 @@ public final class MirrorEngine {
         }
         // Conservative initial threshold: no unattended empty-root or mass purge.
         if mirrorEnabled && protection.blocks(sourceCount:source.count,targetCount:target.count,deletions:deletes.count) {
-            let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count); sorgente=\(source.count); soglia assoluta=\(protection.protectAbsolute ? String(protection.absoluteLimit) : "disattivata"); soglia percentuale=\(protection.protectFraction ? String(protection.percentLimit) : "disattivata"); minimo=\(protection.minimumFractionCount); protezione sorgente vuota=\(protection.protectEmptySource)"
+            let triggers=[
+                protection.protectEmptySource && source.isEmpty ? "sorgente vuota":nil,
+                protection.protectAbsolute && deletes.count>=max(1,protection.absoluteLimit) ? "soglia assoluta":nil,
+                protection.protectFraction && deletes.count>=max(1,protection.minimumFractionCount) && Double(deletes.count)/Double(max(target.count,1))>=Double(max(1,min(100,protection.percentLimit)))/100 ? "soglia percentuale":nil
+            ].compactMap{$0}.joined(separator:", ")
+            let message="[MIRROR_PROTECTION] Causa accertata: \(triggers). Protezione cancellazioni massive: \(deletes.count) su \(target.count); sorgente=\(source.count); soglia assoluta=\(protection.protectAbsolute ? String(protection.absoluteLimit) : "disattivata"); soglia percentuale=\(protection.protectFraction ? String(protection.percentLimit) : "disattivata"); minimo=\(protection.minimumFractionCount); protezione sorgente vuota=\(protection.protectEmptySource)"
             if !continueOnError {throw LiteError.blocked(message+". Nessuna scrittura sul server per questo ciclo.")}
             result.deferredDeletions+=deletes.count
             if let cycle {
@@ -1059,7 +1064,7 @@ public final class MirrorEngine {
             result.errors+=1;completed+=1
             if phase != "cancellazione" {plan.incompleteCopies.insert(path)}
             if phase == "trasferimento file" {average.failFile()}
-            if let detail=event(.error,plan,path,message:details(phase+": "+(phase=="cancellazione" ? deletionError(error):error.localizedDescription))){try db.appendEvent(detail)}
+            if let detail=event(.error,plan,path,message:details("[OPERATION_FAILED] Fase: "+phase+"; errore osservato: "+(phase=="cancellazione" ? deletionError(error):error.localizedDescription)+"; dominio: "+(error as NSError).domain+"; codice: "+String((error as NSError).code))){try db.appendEvent(detail)}
             if let id=activeIntent {
                 try db.markQuiescent(id)
                 do {
@@ -1319,8 +1324,13 @@ public final class MirrorEngine {
                     var failedChildren=Set<String>()
                     for path in plan.deletes {
                         if blockedPairs.contains(plan.config.id) || potentialMove(plan,path) || plan.heldPaths.contains(where:{related($0,path)}) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
+                            var reasons:[String]=[]
+                            if blockedPairs.contains(plan.config.id){reasons.append("coppia con mutazione non confermata")}
+                            if potentialMove(plan,path){reasons.append("possibile spostamento: corrispondenza di nome, dimensione o identità sorgente; correlazione non accertata")}
+                            if let held=plan.heldPaths.first(where:{related($0,path)}){reasons.append("percorso isolato: "+held)}
+                            if let child=failedChildren.first(where:{$0.hasPrefix(path+"/")}){reasons.append("elemento discendente non eliminato: "+child)}
                             failedChildren.insert(path)
-                            try skipped(plan,path,"Cancellazione rimandata: possibile trasferimento correlato o elemento dipendente")
+                            try skipped(plan,path,"[DELETE_DEPENDENCY] Cancellazione rimandata; "+reasons.joined(separator:"; "))
                             result.deferredDeletions+=1;continue
                         }
                         do {
