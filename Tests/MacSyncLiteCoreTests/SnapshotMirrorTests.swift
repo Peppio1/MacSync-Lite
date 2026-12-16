@@ -141,7 +141,10 @@ final class SnapshotMirrorTests:XCTestCase {
             try FileManager.default.removeItem(at:l.source.appendingPathComponent("obsolete.jpg"))
             let e=try engine(l)
             var scans:[MirrorEngine.ScanSide]=[]
-            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,onScan:{scans.append($0)})
+            let cycle=UUID()
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,cycle:cycle,onScan:{scans.append($0)})
+            let warnings=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.skipped)
+            XCTAssertTrue(warnings.contains{$0.message.contains("RECOVERY_DIRTY_SNAPSHOT") && $0.message.contains("TEST_INTERRUPTION") && $0.sourceRoot==l.source.path && $0.destinationRoot==l.target.path})
             XCTAssertEqual(scans.filter{$0 == .destination}.count,1)
             XCTAssertEqual(result.errors,0)
             XCTAssertEqual(try read("keep.jpg",l.target),"changed")
