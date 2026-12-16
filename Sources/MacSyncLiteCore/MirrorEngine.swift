@@ -1304,7 +1304,28 @@ public final class MirrorEngine {
                     }
                     plans[index]=plan
                 }
-            } else if mirrorEnabled {result.deferredDeletions+=plans.reduce(0){$0+$1.deletes.count}}
+            } else if mirrorEnabled {
+                // Keep the conservative global hold, but expose every deferred
+                // path and the actual gate rather than only an aggregate count.
+                let reason: String
+                if continueOnError {
+                    if !allPlansComplete {
+                        reason="inventario o riconciliazione incompleta"
+                    } else if !blockedPairs.isEmpty {
+                        reason="una o più coppie non verificabili"
+                    } else {
+                        reason="operazione precedente senza sorgente verificabile"
+                    }
+                } else {
+                    reason="ciclo con errori o elementi instabili"
+                }
+                for plan in plans {
+                    for path in plan.deletes {
+                        try skipped(plan,path,"Cancellazione rimandata: "+reason)
+                        result.deferredDeletions+=1
+                    }
+                }
+            }
             diagnostics.removeAll(keepingCapacity:true)
             phase="verifica finale"
             activePath="";activeSource="";activeTarget=""
