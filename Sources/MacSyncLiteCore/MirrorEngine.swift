@@ -1321,7 +1321,7 @@ public final class MirrorEngine {
                 }
                 for plan in plans {
                     for path in plan.deletes {
-                        try skipped(plan,path,"Cancellazione rimandata: "+reason)
+                        if let detail=event(.skipped,plan,path,message:"Cancellazione rimandata: "+reason){try db.appendEvent(detail)}
                         result.deferredDeletions+=1
                     }
                 }
