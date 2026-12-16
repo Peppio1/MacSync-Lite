@@ -599,7 +599,12 @@ public final class MirrorEngine {
             let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count)"
             if !continueOnError {throw LiteError.blocked(message+". Nessuna scrittura sul server per questo ciclo.")}
             result.deferredDeletions+=deletes.count
-            if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))}
+            if let cycle {
+                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))
+                for path in deletes {
+                    try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))
+                }
+            }
             deletes=[]
         }
         result.sourceEntries+=source.count;result.destinationEntries+=target.count
