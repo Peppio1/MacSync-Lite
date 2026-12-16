@@ -199,7 +199,13 @@ final class SnapshotDatabase {
     func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry],stoppedBatchBoot:String?=nil,allowStoppedBatch:Bool=false,retired:[UUID]=[])throws {
         batchAliases.removeValue(forKey:id)
         try transaction {
-            var unconfirmed=Set<String>()
+            // A fresh inventory supersedes stopped single-operation journals
+            // as well as batches. Never retain a source proof for an uncertain
+            // path or its descendants merely because metadata still matches.
+            let isolated = try deferred(id)
+            let single = try pending(id)
+            let uncertain = isolated + (single.map { [$0] } ?? [])
+            var unconfirmed=Set(uncertain.map{WindowsPathSafety.comparisonFold($0.path)})
             for owner in [id]+retired {
                 let outstanding=try batch(owner)
                 if owner==id && outstanding.isEmpty {continue}
@@ -238,7 +244,8 @@ final class SnapshotDatabase {
                 let encoder=JSONEncoder()
                 for (path,entry) in entries {
                     try bind(id.uuidString,1,s);try bind(path,2,s)
-                    let saved = !unconfirmed.isEmpty && unconfirmed.contains(WindowsPathSafety.comparisonFold(path))
+                    let foldedPath=WindowsPathSafety.comparisonFold(path)
+                    let saved = unconfirmed.contains(where:{foldedPath==$0 || foldedPath.hasPrefix($0+"/")})
                         ? SnapshotEntry(target:entry.target,sourceProof:nil) : entry
                     try bind(encoder.encode(saved),3,s);try done(s)
                     guard sqlite3_reset(s)==SQLITE_OK,sqlite3_clear_bindings(s)==SQLITE_OK else { throw failure() }
