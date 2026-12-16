@@ -50,6 +50,41 @@ final class SnapshotMirrorTests:XCTestCase {
         XCTAssertTrue(scans.allSatisfy{$0 == .source},"A synchronization must never invoke a full destination scan")
         return result
     }
+    func testFreshInventoryInvalidatesDeferredSourceProof()throws {
+        try lab { l in
+            try write("original","uncertain.jpg",l.source)
+            try write("stable","stable.jpg",l.source)
+            do {
+                let e=try engine(l)
+                _=try e.verifyArchive([l.pair])
+                _=try e.synchronize([l.pair],mirrorEnabled:false)
+            }
+            let dbURL=l.state.appendingPathComponent("snapshot.sqlite3")
+            do {
+                let db=try SnapshotDatabase(dbURL)
+                let saved=try XCTUnwrap(db.read(l.pair.id))
+                let previous=try XCTUnwrap(saved.entries["uncertain.jpg"])
+                XCTAssertNotNil(previous.sourceProof)
+                let intent=MutationIntent(pair:l.pair.id,path:"uncertain.jpg",kind:.copy,
+                    previous:previous,source:try FileStamp(rawStat(l.source.appendingPathComponent("uncertain.jpg"))),
+                    sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+                try db.beginMutation(intent)
+                try db.markQuiescent(l.pair.id)
+                try db.deferPending(l.pair.id)
+            }
+            do {
+                let e=try engine(l)
+                _=try e.scanDestinations([l.pair])
+            }
+            let db=try SnapshotDatabase(dbURL)
+            let saved=try XCTUnwrap(db.read(l.pair.id))
+            XCTAssertTrue(try db.deferred(l.pair.id).isEmpty)
+            XCTAssertNil(saved.entries["uncertain.jpg"]?.sourceProof)
+            XCTAssertNotNil(saved.entries["stable.jpg"]?.sourceProof)
+            XCTAssertEqual(try read("uncertain.jpg",l.target),"original")
+        }
+    }
+
     private func persistentScenario(_ l:Lab,transfer:StageTransferEngine)throws {
         try write("initial","existing.jpg",l.source)
         try write("old","obsolete/old.jpg",l.target)
