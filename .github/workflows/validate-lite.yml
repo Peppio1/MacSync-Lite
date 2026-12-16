@@ -14,6 +14,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      smb_runner:
+        description: Standard ARM64 runner for genuine SMB validation
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
 concurrency:
   group: lite-validation-${{ github.ref }}
   cancel-in-progress: true
@@ -111,10 +117,9 @@ jobs:
           grep -F 'LITE_V016_UPGRADE_015 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
   smb:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # ARM has a verified native Homebrew Samba bottle for macOS 15.
-    # Intel attempted source builds and timed out; retain independent local
-    # and upgrade jobs on Intel and the same genuine smbfs assertions here.
-    runs-on: macos-15
+    # Standard ARM runners only; select the other image on manual dispatch
+    # if queue assignment expires. Preserve the same mandatory SMB checks.
+    runs-on: ${{ inputs.smb_runner || 'macos-26' }}
     timeout-minutes: 55
     env:
       MACSYNC_LITE_REQUIRE_SMB: '1'
@@ -149,7 +154,12 @@ jobs:
           test "$(uname -m)" = arm64
           # Refuse to spend the job compiling Samba when the native bottle
           # disappears. Require the exact architecture/OS bottle metadata.
-          brew info --json=v2 samba | python3 -c 'import json,sys; f=json.load(sys.stdin)["formulae"][0]; bottles=f["bottle"]["stable"]["files"]; assert "arm64_sequoia" in bottles, "Native Samba bottle unavailable"; print("Samba native bottle available:",f["versions"]["stable"])'
+          case "$(sw_vers -productVersion)" in
+            15.*) export SAMBA_BOTTLE=arm64_sequoia ;;
+            26.*) export SAMBA_BOTTLE=arm64_tahoe ;;
+            *) echo "Unsupported macOS image"; exit 1 ;;
+          esac
+          brew info --json=v2 samba | python3 -c 'import json,sys,os; f=json.load(sys.stdin)["formulae"][0]; bottles=f["bottle"]["stable"]["files"]; assert os.environ["SAMBA_BOTTLE"] in bottles, "Native Samba bottle unavailable"; print("Samba native bottle available:",f["versions"]["stable"])'
           brew install samba
           test -x "$(brew --prefix)/sbin/samba-dot-org-smbd"
           "$(brew --prefix)/sbin/samba-dot-org-smbd" --version
