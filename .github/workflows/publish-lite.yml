@@ -79,7 +79,7 @@ jobs:
             echo "Release already exists; refusing to overwrite"; exit 1
           fi
           # Latest attempt retains previously successful jobs on a selective retry.
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" | jq -e '([.jobs[].name]|sort)==["local","package","smb","upgrade"] and all(.jobs[];.conclusion=="success") and any(.jobs[];.name=="package" and any(.steps[];.name=="Verify Sparkle install and tamper rejection" and .conclusion=="success")) and any(.jobs[];.name=="upgrade" and any(.steps[];.name=="Validate interrupted batch upgrade from exact released v0.1.5 core" and .conclusion=="success"))'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" | jq -e '([.jobs[].name]|sort)==["local","package","smb","upgrade"] and all(.jobs[];.conclusion=="success") and any(.jobs[];.name=="package" and any(.steps[];.name=="Verify Sparkle install and tamper rejection" and .conclusion=="success")) and any(.jobs[];.name=="upgrade" and any(.steps[];.name=="Validate interrupted batch upgrade from exact released v0.1.6 core" and .conclusion=="success"))'
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
           jq -e --arg sha "$tested" --argjson run "$RUN_ID" --arg name "macsync-lite-internal-$version" '.name==$name and .expired==false and .workflow_run.id==$run and .workflow_run.head_sha==$sha and (.digest|test("^sha256:[0-9a-f]{64}$"))' artifact.json
           digest="$(jq -er .digest artifact.json)"
