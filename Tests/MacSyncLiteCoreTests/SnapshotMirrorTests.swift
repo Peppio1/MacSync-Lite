@@ -134,7 +134,8 @@ final class SnapshotMirrorTests:XCTestCase {
             }
             do {
                 let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
-                try db.dirty(l.pair.id,true)
+                try db.dirty(l.pair.id,true,reason:"[TEST_INTERRUPTION] Simulazione snapshot incerto")
+                XCTAssertTrue(try XCTUnwrap(db.dirtyReason(l.pair.id)).contains("TEST_INTERRUPTION"))
             }
             try write("changed","keep.jpg",l.source)
             try FileManager.default.removeItem(at:l.source.appendingPathComponent("obsolete.jpg"))

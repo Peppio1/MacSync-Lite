@@ -887,6 +887,12 @@ public final class MirrorEngine {
                try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
                try eligible.contains(where:{try read($0.0,$0.1)?.dirty==true}) {
                 onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
+                if let cycle {
+                    for (config,pair) in eligible where try read(config,pair)?.dirty==true {
+                        let reason=try db.dirtyReason(config.id) ?? "Causa originaria non disponibile (snapshot precedente o journal mancante)"
+                        try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"[RECOVERY_DIRTY_SNAPSHOT] Scansione correttiva: snapshot incerto senza journal; ultima transizione registrata: "+reason))
+                    }
+                }
                 _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
                 capacities=try db.capacities()
             }
