@@ -123,6 +123,34 @@ final class SnapshotMirrorTests:XCTestCase {
         }
     }
 
+    func testUnattendedDirtySnapshotCorrectiveInventory()throws {
+        try lab { l in
+            try write("original","keep.jpg",l.source)
+            try write("obsolete","obsolete.jpg",l.source)
+            do {
+                let e=try engine(l)
+                _=try e.verifyArchive([l.pair])
+                _=try e.synchronize([l.pair],mirrorEnabled:false)
+            }
+            do {
+                let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                try db.dirty(l.pair.id,true)
+            }
+            try write("changed","keep.jpg",l.source)
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("obsolete.jpg"))
+            let e=try engine(l)
+            var scans:[MirrorEngine.ScanSide]=[]
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,onScan:{scans.append($0)})
+            XCTAssertEqual(scans.filter{$0 == .destination}.count,1)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(try read("keep.jpg",l.target),"changed")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("obsolete.jpg").path))
+            let again=try runCycle(e,[l.pair])
+            XCTAssertEqual(again.copied,0)
+            XCTAssertEqual(again.deleted,0)
+        }
+    }
+
     private func persistentScenario(_ l:Lab,transfer:StageTransferEngine)throws {
         try write("initial","existing.jpg",l.source)
         try write("old","obsolete/old.jpg",l.target)

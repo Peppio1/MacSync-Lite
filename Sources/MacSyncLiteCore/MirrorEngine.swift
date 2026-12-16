@@ -190,6 +190,7 @@ public final class MirrorEngine {
             let previous=try read(config,pair)
             let retired=try db.retiredBatches(matching:pair.binding,excluding:Set(configuration.map(\.id)))
             let stoppedPaths=Set(try db.batch(config.id).map(\.path))
+            let unexplainedDirty = try previous?.dirty == true && db.pending(config.id)==nil && db.deferred(config.id).isEmpty
             let source=allSource ? try scan(pair,.source,cancelled,onScan,onProgress):[:]
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
             if allSource{sourceTotals.add(source)}
@@ -197,7 +198,7 @@ public final class MirrorEngine {
             var rows:[String:SnapshotEntry]=[:]
             for (path,actual) in target {
                 var proof:FileStamp?
-                if let old=previous?.entries[path],old.target==actual {proof=old.sourceProof}
+                if !unexplainedDirty,let old=previous?.entries[path],old.target==actual {proof=old.sourceProof}
                 else if previous==nil,let observed=source[path],observed.kind == .file,observed.metadataMatches(actual){proof=observed}
                 // An interrupted new-file member is not a confirmed copy.
                 // Keep the actual target, but force normal verification/copy
@@ -872,6 +873,18 @@ public final class MirrorEngine {
             if try db.hasActiveBatch(),eligible.count==configuration.count,
                try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
                try eligible.contains(where:{try !db.retiredBatches(matching:$0.1.binding,excluding:Set(configuration.map(\.id))).isEmpty}) {
+                onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
+                _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+                capacities=try db.capacities()
+            }
+            // A dirty snapshot without any surviving journal cannot be
+            // recovered incrementally. In unattended mode, refresh only
+            // when every configured pair is available and identities match.
+            // Never adopt a new binding or discard an outstanding worker.
+            if continueOnError,eligible.count==configuration.filter(\.isComplete).count,
+               !eligible.isEmpty,try !db.hasActiveBatch(),
+               try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
+               try eligible.contains(where:{try read($0.0,$0.1)?.dirty==true}) {
                 onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
                 _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
                 capacities=try db.capacities()
