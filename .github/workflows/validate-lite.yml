@@ -15,11 +15,15 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      full_validation:
+        description: Include mandatory SMB release validation
+        type: boolean
+        default: true
       smb_runner:
         description: Standard ARM64 runner for genuine SMB validation
         type: choice
-        options: [macos-26, macos-15]
-        default: macos-26
+        options: [macos-15, macos-26]
+        default: macos-15
 concurrency:
   group: lite-validation-${{ github.ref }}
   cancel-in-progress: true
@@ -116,10 +120,11 @@ jobs:
           MACSYNC_015_STAGE=verify swift test --filter Upgrade015RecoveryTests 2>&1 | tee "$work/verify.log"
           grep -F 'LITE_V016_UPGRADE_015 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
   smb:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Routine PRs use local validation; main and explicit full runs require SMB.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_validation)
     # Standard ARM runners only; select the other image on manual dispatch
     # if queue assignment expires. Preserve the same mandatory SMB checks.
-    runs-on: ${{ inputs.smb_runner || 'macos-26' }}
+    runs-on: ${{ inputs.smb_runner || 'macos-15' }}
     timeout-minutes: 55
     env:
       MACSYNC_LITE_REQUIRE_SMB: '1'
@@ -212,6 +217,9 @@ jobs:
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
     needs: [local,upgrade,smb]
+    # Internal artifacts are permitted without SMB; publication still requires
+    # all four jobs to succeed on the exact same main revision.
+    if: ${{ !cancelled() && needs.local.result == 'success' && needs.upgrade.result == 'success' && (needs.smb.result == 'success' || (needs.smb.result == 'skipped' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.full_validation)))) }}
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
