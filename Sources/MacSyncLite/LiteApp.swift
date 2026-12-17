@@ -247,6 +247,13 @@ private final class Cancellation: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath:url.path,isDirectory:&directory),directory.boolValue else {
             status="Selezionare una cartella disponibile.";return
         }
+        let selectedPath=url.resolvingSymlinksInPath().path
+        let current=settings.pairs[i]
+        // A repeated selection must not detach the journal from its mapping.
+        if selectedPath.utf8.elementsEqual((source ? current.source:current.destination).utf8) {
+            status="Percorso già configurato. Per sostituire il volume rimuovere prima il percorso."
+            return
+        }
         // Capture the real destination identity while the selected volume is available.
         if !source {
             let path=url.resolvingSymlinksInPath().path
@@ -468,8 +475,8 @@ private final class Cancellation: @unchecked Sendable {
                 }
                 let value:MirrorResult
                 if sourceOnly {value=try engine.scanSources(selected,cancelled:flag.isCancelled,onProgress:observe)}
-                else if destinationOnly {value=try engine.scanDestinations(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
-                else if audit {value=try engine.verifyArchive(selected,allowStoppedBatch:!scheduledAudit,cancelled:flag.isCancelled,onProgress:observe)}
+                else if destinationOnly {value=try engine.scanDestinations(selected,allowStoppedBatch:true,cancelled:flag.isCancelled,onProgress:observe)}
+                else if audit {value=try engine.verifyArchive(selected,allowStoppedBatch:true,cancelled:flag.isCancelled,onProgress:observe)}
                 else {value=try engine.synchronize(cfg.pairs,mirrorEnabled:cfg.mirror,rectifyNames:cfg.rectify,protection:cfg.mirrorProtection ?? LiteMirrorProtection(),continueOnError:true,cancelled:flag.isCancelled,onProgress:observe,cycle:cycle,retainedCycles:retained)}
                 outcome = .success(value)
             } catch {outcome = .failure(error)}
@@ -494,9 +501,9 @@ private final class Cancellation: @unchecked Sendable {
                         }
                         if let rows=value.destinationCapacity {self.archive.destinationCapacity=rows}
                         self.saveArchive()
-                        self.status=value.skippedUnstable>0 ? "Copie completate; file in modifica rimandati e cancellazioni sospese." : "Sincronizzazione completata."
-                        if value.errors>0 || value.skippedFailed>0 || value.deferredDeletions>0 {
-                            self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese."
+                        self.status="Sincronizzazione completata."
+                        if value.errors>0 || value.skippedUnstable>0 || value.skippedFailed>0 || value.deferredDeletions>0 {
+                            self.status="Ciclo terminato con avvisi: \(value.errors) errori, \(value.skippedUnstable) file in modifica, \(value.skippedFailed) operazioni rimandate, \(value.deferredDeletions) cancellazioni sospese (possono essere incluse nelle operazioni rimandate)."
                         }
                         if value.recoveredOperations>0 {self.status+=" Operazioni recuperate: \(value.recoveredOperations)."}
                         if let timing=value.batchTimingSummary {self.status+=" "+timing+"."}
@@ -568,7 +575,11 @@ private struct LiteCounts:Codable,Equatable {
     var renamed:Int
     var skipped:Int
     var errors:Int?
-    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors}
+    var deferredDeletions:Int?
+    var recoveredOperations:Int?
+    var unstableFiles:Int?
+    var deferredOperations:Int?
+    init(_ r:MirrorResult){newFiles=r.newFiles;updatedFiles=r.updatedFiles;copied=r.copied;directories=r.createdDirectories;deleted=r.deleted;renamed=r.renamed;skipped=r.skippedUnstable+r.skippedFailed;errors=r.errors;deferredDeletions=r.deferredDeletions;recoveredOperations=r.recoveredOperations;unstableFiles=r.skippedUnstable;deferredOperations=r.skippedFailed}
 }
 private struct LiteCycleRecord:Codable,Identifiable,Equatable {
     var id=UUID()
@@ -808,6 +819,23 @@ private struct LiteFolderZone:View {
                     metric("Rettificati",c?.renamed,"pencil",MacSyncColors.blue(scheme))
                     metric("Saltati",c?.skipped,"forward.end",Color.purple)
                     metric("Errori",c?.errors ?? model.lastCycle.map{$0.level=="Errore" ? 1:0},"exclamationmark.triangle",MacSyncColors.red(scheme))
+                }
+                if let c {
+                    HStack(spacing:12){
+                        if let deferred=c.deferredDeletions {
+                            Label("\(deferred) cancellazioni sospese",systemImage:"shield").foregroundStyle(deferred>0 ? Color.orange : Color.secondary)
+                        }
+                        if let recovered=c.recoveredOperations {
+                            Label("\(recovered) operazioni recuperate",systemImage:"arrow.clockwise").foregroundStyle(recovered>0 ? MacSyncColors.green(scheme) : Color.secondary)
+                        }
+                        Spacer()
+                    }.font(.caption)
+                    if let unstable=c.unstableFiles,let failed=c.deferredOperations {
+                        Text("File in modifica: \(unstable) · Altre operazioni rimandate: \(failed)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if let cycle=model.lastCycle,cycle.level != "Completato" {
+                    Text(cycle.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
             LitePanel("Cartelle",icon:"folder",compact:true){
@@ -1081,7 +1109,7 @@ private struct LiteFolderZone:View {
                     HStack(alignment:.top,spacing:10){
                         Text(liteDate(r.finished)).font(.caption).frame(width:146,alignment:.leading)
                         statusLabel(r.level).frame(width:90,alignment:.leading)
-                        VStack(alignment:.leading,spacing:4){Text(r.kind).fontWeight(.semibold);Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled);if let c=r.counts,r.kind=="Sincronizzazione"{Text("\(c.copied) copie · \(c.directories) cartelle · \(c.deleted) eliminati · \(c.renamed) rettificati · \(c.skipped) saltati").font(.caption)}}
+                        VStack(alignment:.leading,spacing:4){Text(r.kind).fontWeight(.semibold);Text(r.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled);if let c=r.counts,r.kind=="Sincronizzazione"{Text("\(c.copied) copie · \(c.directories) cartelle · \(c.deleted) eliminati · \(c.renamed) rettificati · \(c.skipped) saltati").font(.caption);if let deferred=c.deferredDeletions,let recovered=c.recoveredOperations{Text("\(deferred) cancellazioni sospese · \(recovered) operazioni recuperate").font(.caption).foregroundStyle(.secondary)}}}
                         Spacer()
                         if r.kind=="Sincronizzazione" {Button("Dettagli…"){selectedMetric=LiteDetailRequest(cycle:r,kind:.new)}.controlSize(.small)}
                     }
@@ -1111,7 +1139,7 @@ private struct LiteFolderZone:View {
                     if record.kind=="Sincronizzazione" {
                         do {
                             try LiteLogExport.details(stateDirectory:directory,cycle:record.id){event in
-                                let level=event.kind == .error ? "Errore":event.kind == .skipped ? "Avviso":"Completato"
+                                let level=LiteLogExport.severity(event)
                                 try write([formatter.string(from:event.at),level,event.kind.title,event.message,record.id.uuidString,"Dettaglio",event.path,event.sourceRoot,event.destinationRoot,event.renamedPath ?? "",event.bytes.map{String($0)} ?? "",event.sourceRelativePath ?? event.path])
                             }
                         } catch {

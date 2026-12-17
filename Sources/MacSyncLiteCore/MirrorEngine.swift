@@ -188,7 +188,9 @@ public final class MirrorEngine {
         var measurements:[(URL,DirectoryBinding)]=[]
         for (config,pair) in bound {
             let previous=try read(config,pair)
+            let retired=try db.retiredBatches(matching:pair.binding,excluding:Set(configuration.map(\.id)))
             let stoppedPaths=Set(try db.batch(config.id).map(\.path))
+            let unexplainedDirty = try previous?.dirty == true && db.pending(config.id)==nil && db.deferred(config.id).isEmpty
             let source=allSource ? try scan(pair,.source,cancelled,onScan,onProgress):[:]
             let target=try scan(pair,.destination,cancelled,onScan,onProgress)
             if allSource{sourceTotals.add(source)}
@@ -196,7 +198,7 @@ public final class MirrorEngine {
             var rows:[String:SnapshotEntry]=[:]
             for (path,actual) in target {
                 var proof:FileStamp?
-                if let old=previous?.entries[path],old.target==actual {proof=old.sourceProof}
+                if !unexplainedDirty,let old=previous?.entries[path],old.target==actual {proof=old.sourceProof}
                 else if previous==nil,let observed=source[path],observed.kind == .file,observed.metadataMatches(actual){proof=observed}
                 // An interrupted new-file member is not a confirmed copy.
                 // Keep the actual target, but force normal verification/copy
@@ -204,7 +206,8 @@ public final class MirrorEngine {
                 rows[path]=SnapshotEntry(target:actual,sourceProof:stoppedPaths.contains(path) ? nil:proof)
             }
             try check(pair,cancelled)
-            try db.replace(config.id,binding:pair.binding,entries:rows,stoppedBatchBoot:bootSession,allowStoppedBatch:true)
+            try db.replace(config.id,binding:pair.binding,entries:rows,stoppedBatchBoot:bootSession,allowStoppedBatch:true,retired:retired)
+            if !retired.isEmpty {try db.log(config.id,"recupero automatico","Lotti di configurazioni precedenti riconciliati: \(retired.count)")}
             try db.log(config.id,"scansione destinazione","elementi=\(target.count)")
             measurements.append((pair.target,pair.binding.target))
         }
@@ -423,6 +426,14 @@ public final class MirrorEngine {
         if actual==pending.previous?.target {
             // Previous state still intact (including a new path still absent).
             // Retry from the fresh plan, not from stale operations.
+        } else if pending.kind == .copy,actual==nil,pending.previous?.target.kind == .file,
+                  let expected=pending.source,expected.kind == .file,
+                  let source=try parentOf(pending.originalSourcePath ?? path,root:pair.source,device:pair.sourceDevice,expectedDirectory:{pending.sourceParents[$0]}),
+                  try source.item()==expected {
+            // The old destination vanished during replacement. The parent and
+            // absence are checked again below. Plan a fresh exclusive copy.
+            entry=nil
+            message="Destinazione mancante confermata, copia da ripianificare"
         } else if pending.kind == .delete,actual==nil,pending.previous != nil {
             entry=nil;event = .deleted;message="Recupero: cancellazione già confermata"
         } else if pending.kind == .delete,actual != nil {
@@ -586,10 +597,20 @@ public final class MirrorEngine {
         }
         // Conservative initial threshold: no unattended empty-root or mass purge.
         if mirrorEnabled && protection.blocks(sourceCount:source.count,targetCount:target.count,deletions:deletes.count) {
-            let message="Protezione cancellazioni massive: \(deletes.count) su \(target.count)"
+            let triggers=[
+                protection.protectEmptySource && source.isEmpty ? "sorgente vuota":nil,
+                protection.protectAbsolute && deletes.count>=max(1,protection.absoluteLimit) ? "soglia assoluta":nil,
+                protection.protectFraction && deletes.count>=max(1,protection.minimumFractionCount) && Double(deletes.count)/Double(max(target.count,1))>=Double(max(1,min(100,protection.percentLimit)))/100 ? "soglia percentuale":nil
+            ].compactMap{$0}.joined(separator:", ")
+            let message="[MIRROR_PROTECTION] Causa accertata: \(triggers). Protezione cancellazioni massive: \(deletes.count) su \(target.count); sorgente=\(source.count); soglia assoluta=\(protection.protectAbsolute ? String(protection.absoluteLimit) : "disattivata"); soglia percentuale=\(protection.protectFraction ? String(protection.percentLimit) : "disattivata"); minimo=\(protection.minimumFractionCount); protezione sorgente vuota=\(protection.protectEmptySource)"
             if !continueOnError {throw LiteError.blocked(message+". Nessuna scrittura sul server per questo ciclo.")}
             result.deferredDeletions+=deletes.count
-            if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))}
+            if let cycle {
+                try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))
+                for path in deletes {
+                    try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:path,sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:message))
+                }
+            }
             deletes=[]
         }
         result.sourceEntries+=source.count;result.destinationEntries+=target.count
@@ -852,6 +873,34 @@ public final class MirrorEngine {
                 }
                 eligible=available.isEmpty ? []:try pairs(available)
             } else {eligible=try pairs(configuration)}
+            // One corrective inventory before planning any writes. Keep ordinary
+            // same-ID recovery on its content-verifying, incremental path.
+            if try db.hasActiveBatch(),eligible.count==configuration.count,
+               try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
+               try eligible.contains(where:{try !db.retiredBatches(matching:$0.1.binding,excluding:Set(configuration.map(\.id))).isEmpty}) {
+                onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
+                if let cycle {try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",message:"[RECOVERY_RETIRED_BATCH] Scansione correttiva: lotto di configurazione precedente"))}
+                _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+                capacities=try db.capacities()
+            }
+            // A dirty snapshot without any surviving journal cannot be
+            // recovered incrementally. In unattended mode, refresh only
+            // when every configured pair is available and identities match.
+            // Never adopt a new binding or discard an outstanding worker.
+            if continueOnError,eligible.count==configuration.filter(\.isComplete).count,
+               !eligible.isEmpty,try !db.hasActiveBatch(),
+               try eligible.allSatisfy({try db.pending($0.0.id)==nil && db.deferred($0.0.id).isEmpty}),
+               try eligible.contains(where:{try read($0.0,$0.1)?.dirty==true}) {
+                onProgress(LiteProgress(phase:"Scansione correttiva destinazione",path:""))
+                if let cycle {
+                    for (config,pair) in eligible where try read(config,pair)?.dirty==true {
+                        let reason=try db.dirtyReason(config.id) ?? "Causa originaria non disponibile (snapshot precedente o journal mancante)"
+                        try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.skipped,path:"",sourceRoot:pair.source.path,destinationRoot:pair.target.path,message:"[RECOVERY_DIRTY_SNAPSHOT] Scansione correttiva: snapshot incerto senza journal; ultima transizione registrata: "+reason))
+                    }
+                }
+                _=try inventoryDestinations(configuration,full:false,cancelled:cancelled,onScan:onScan,onProgress:onProgress)
+                capacities=try db.capacities()
+            }
             for (config,pair) in eligible {
                 activeSource=pair.source.path;activeTarget=pair.target.path
                 // SMB requires direct Rclone for every mutation. No native fallback,
@@ -893,6 +942,13 @@ public final class MirrorEngine {
             // must not authorize deletions elsewhere, even with continuation.
             if try db.hasActiveBatch(){
                 guard continueOnError else{throw LiteError.blocked("Lotto pendente su coppia non riconciliata")}
+                if allPlansComplete {
+                    result.errors+=1
+                    if let cycle {
+                        try db.appendEvent(LiteFileEvent(cycle:cycle,kind:.error,path:"",sourceRoot:"",destinationRoot:"",
+                            message:"Cancellazioni sospese per un lotto di una coppia non riconciliata. Verificare le cartelle originali ed eseguire una scansione destinazione."))
+                    }
+                }
                 allPlansComplete=false
             }
             // Simulate the real execution order before any server mutation.
@@ -1008,7 +1064,7 @@ public final class MirrorEngine {
             result.errors+=1;completed+=1
             if phase != "cancellazione" {plan.incompleteCopies.insert(path)}
             if phase == "trasferimento file" {average.failFile()}
-            if let detail=event(.error,plan,path,message:details(phase+": "+(phase=="cancellazione" ? deletionError(error):error.localizedDescription))){try db.appendEvent(detail)}
+            if let detail=event(.error,plan,path,message:details("[OPERATION_FAILED] Fase: "+phase+"; errore osservato: "+(phase=="cancellazione" ? deletionError(error):error.localizedDescription)+"; dominio: "+(error as NSError).domain+"; codice: "+String((error as NSError).code))){try db.appendEvent(detail)}
             if let id=activeIntent {
                 try db.markQuiescent(id)
                 do {
@@ -1229,6 +1285,7 @@ public final class MirrorEngine {
             if continueOnError {
                 for plan in plans {
                     let uncertain=plan.incompleteCopies.union(plan.heldPaths)
+                    let deferredIntents=uncertain.isEmpty ? [] : try db.deferred(plan.config.id)
                     for path in uncertain {
                         if let stamp=plan.source[path],stamp.kind == .file {
                             pendingSizes.insert(stamp.size)
@@ -1242,9 +1299,15 @@ public final class MirrorEngine {
                                 pendingProofs.insert("\(stamp.inode):\(stamp.birthSec):\(stamp.birthNS)")
                             }
                         } else {
-                            // A deferred prior copy whose source has since
-                            // vanished is unresolved, not evidence of a move.
-                            unknownDependencies=true
+                            // A stopped deletion is not an unfinished copy.
+                            // Its own path and ancestors remain protected by
+                            // heldPaths. Only exclude it from the global move
+                            // gate when the journal explicitly proves its kind.
+                            let isolated=deferredIntents.filter{related($0.path,path)}
+                            let deletionOnly = !plan.incompleteCopies.contains(where:{related($0,path)})
+                                && isolated.contains(where:{WindowsPathSafety.comparisonFold($0.path)==WindowsPathSafety.comparisonFold(path)})
+                                && isolated.allSatisfy{$0.kind == .delete && $0.safeToInspect(currentBoot:bootSession)}
+                            if !deletionOnly {unknownDependencies=true}
                         }
                     }
                 }
@@ -1261,8 +1324,13 @@ public final class MirrorEngine {
                     var failedChildren=Set<String>()
                     for path in plan.deletes {
                         if blockedPairs.contains(plan.config.id) || potentialMove(plan,path) || plan.heldPaths.contains(where:{related($0,path)}) || failedChildren.contains(where:{$0.hasPrefix(path+"/")}) {
+                            var reasons:[String]=[]
+                            if blockedPairs.contains(plan.config.id){reasons.append("coppia con mutazione non confermata")}
+                            if potentialMove(plan,path){reasons.append("possibile spostamento: corrispondenza di nome, dimensione o identità sorgente; correlazione non accertata")}
+                            if let held=plan.heldPaths.first(where:{related($0,path)}){reasons.append("percorso isolato: "+held)}
+                            if let child=failedChildren.first(where:{$0.hasPrefix(path+"/")}){reasons.append("elemento discendente non eliminato: "+child)}
                             failedChildren.insert(path)
-                            try skipped(plan,path,"Cancellazione rimandata: possibile trasferimento correlato o elemento dipendente")
+                            try skipped(plan,path,"[DELETE_DEPENDENCY] Cancellazione rimandata; "+reasons.joined(separator:"; "))
                             result.deferredDeletions+=1;continue
                         }
                         do {
@@ -1278,7 +1346,28 @@ public final class MirrorEngine {
                     }
                     plans[index]=plan
                 }
-            } else if mirrorEnabled {result.deferredDeletions+=plans.reduce(0){$0+$1.deletes.count}}
+            } else if mirrorEnabled {
+                // Keep the conservative global hold, but expose every deferred
+                // path and the actual gate rather than only an aggregate count.
+                let reason: String
+                if continueOnError {
+                    if !allPlansComplete {
+                        reason="inventario o riconciliazione incompleta"
+                    } else if !blockedPairs.isEmpty {
+                        reason="una o più coppie non verificabili"
+                    } else {
+                        reason="operazione precedente senza sorgente verificabile"
+                    }
+                } else {
+                    reason="ciclo con errori o elementi instabili"
+                }
+                for plan in plans {
+                    for path in plan.deletes {
+                        if let detail=event(.skipped,plan,path,message:"Cancellazione rimandata: "+reason){try db.appendEvent(detail)}
+                        result.deferredDeletions+=1
+                    }
+                }
+            }
             diagnostics.removeAll(keepingCapacity:true)
             phase="verifica finale"
             activePath="";activeSource="";activeTarget=""

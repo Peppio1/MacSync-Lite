@@ -8,31 +8,18 @@ Anziché rileggere l'intero archivio remoto a ogni sincronizzazione, conserva un
 
 ## Download
 
-[![Scarica MacSync-Lite v0.1.5 per macOS](https://img.shields.io/badge/Scarica%20MacSync--Lite-v0.1.5%20DMG-1671C5?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/MacSync-Lite-v0.1.5-universal.dmg)
+[Ultima release disponibile (DMG Universal, ZIP e checksum)](https://github.com/Peppio1/MacSync-Lite/releases/latest)
 
-**[Scarica direttamente il DMG Universal (76,3 MB)](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/MacSync-Lite-v0.1.5-universal.dmg)**
+macOS 13 Ventura o successivo, Intel e Apple Silicon.
 
-[Ultima release disponibile](https://github.com/Peppio1/MacSync-Lite/releases/latest) · [Archivio ZIP](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/MacSync-Lite-v0.1.5-universal.zip) · [Checksum SHA-256](https://github.com/Peppio1/MacSync-Lite/releases/download/v0.1.5/SHA256SUMS) · [Note di rilascio](https://github.com/Peppio1/MacSync-Lite/releases/tag/v0.1.5)
+## Novità della v0.1.7
 
-| Requisito | Compatibilità |
-| --- | --- |
-| Sistema operativo | macOS 13 Ventura o successivo |
-| Processore | Apple Silicon e Intel (Universal) |
-| Sorgenti | Cartelle locali |
-| Destinazioni | Cartelle locali, volumi esterni e condivisioni SMB |
-| Versione pubblicata | v0.1.5 — Build 6 — pubblicata l'11 dicembre 2026 |
+- Recupero automatico prudente degli stati incerti e scansioni correttive quando necessarie.
+- Riconciliazione delle cancellazioni speculari e isolamento delle operazioni indipendenti.
+- Diagnostica più dettagliata delle cause, delle protezioni e dei recuperi.
+- Contatori separati per cancellazioni sospese e operazioni recuperate.
 
-> **Aggiornamento:** usa Impostazioni → Aggiornamenti. È consigliata una nuova scansione destinazione per aggiornare inventario e capacità stimata; obbligatoria se non ancora inizializzata.
-
-## Novità della v0.1.5
-
-- Rclone raggruppa i nuovi file in lotti fino a 32 file / 128 MiB; gli aggiornamenti di file esistenti restano individuali.
-- Journal persistente e recupero mirato dei trasferimenti interrotti; isolamento degli errori e pulizia prudente dei temporanei locali verificati.
-- Coordinamento automatico delle pianificazioni nello stesso giorno (attivo di default): scansione destinazione, quindi sincronizzazione con scansione sorgenti; nessun secondo avvio automatico all'orario originale. Scansione fallita o annullata: ciclo concatenato sospeso.
-- Mantiene le esclusioni di `.DS_Store` e `._*`, le protezioni per spostamenti, la velocità media e Rclone per tutte le destinazioni.
-- Validazione finale locale, SMB di laboratorio, migrazioni da v0.1.3/v0.1.4, UI e Sparkle completata. Benchmark finale su 24 file da 64 KiB: circa 14,22× locale e 2,64× SMB loopback rispetto al percorso individuale; non rappresenta le prestazioni sulla VPN aziendale.
-
-[Note v0.1.5](docs/RELEASE_v0.1.5.md) · [Note v0.1.4](docs/RELEASE_v0.1.4.md) · [Note v0.1.3](docs/RELEASE_v0.1.3.md)
+[Note v0.1.7](docs/RELEASE_v0.1.7.md) · [Note v0.1.6](docs/RELEASE_v0.1.6.md) · [Note v0.1.5](docs/RELEASE_v0.1.5.md)
 
 ## Funzionalità principali
 
@@ -85,7 +72,7 @@ MacSync-Lite e MacSync possono essere installati contemporaneamente. **Non utili
 
 ## Sicurezza e limiti
 
-> MacSync-Lite v0.1.5 è una release pubblicata e validata in laboratorio; resta il collaudo operativo sull'archivio reale. La sincronizzazione speculare non sostituisce un backup indipendente.
+> Le validazioni di laboratorio non sostituiscono il collaudo operativo sull'archivio reale. La sincronizzazione speculare non sostituisce un backup indipendente.
 
 Il motore mantiene controlli sulle identità delle cartelle, sulla disponibilità dei volumi, sui conflitti di percorso e sulle cancellazioni massive. Se un'operazione lascia uno stato incerto, il recupero mirato tenta di verificarne l'esito. In caso di divergenza o identità non confermabile, è necessaria una verifica archivio esplicita. Se dopo un arresto anomalo non è possibile dimostrare la terminazione del processo di trasferimento, può essere necessario riavviare il Mac.
 
@@ -103,7 +90,7 @@ I test locali, i test SMB in laboratorio, la compilazione Universal e i test di 
 
 Dopo la prima installazione, utilizza **Impostazioni → Aggiornamenti** per controllare le nuove versioni. MacSync-Lite dispone di un proprio feed Sparkle firmato, separato da quello di MacSync.
 
-Gli aggiornamenti vengono installati previa conferma e dopo il backup della configurazione e del database locale. La v0.1.5 mantiene la chiave pubblica Sparkle e l'identificativo della v0.1.0, consentendo l'aggiornamento dall'applicazione.
+Gli aggiornamenti vengono installati previa conferma e dopo il backup della configurazione e del database locale. La v0.1.7 mantiene la chiave pubblica Sparkle e l'identificativo della v0.1.0, consentendo l'aggiornamento dall'applicazione.
 
 ---
 

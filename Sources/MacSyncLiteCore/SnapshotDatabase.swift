@@ -54,6 +54,7 @@ final class SnapshotDatabase {
             try exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             try exec("""
                 CREATE TABLE IF NOT EXISTS lite_pair(id TEXT PRIMARY KEY, binding BLOB NOT NULL, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), verified REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS lite_dirty_reason(pair TEXT PRIMARY KEY REFERENCES lite_pair(id) ON DELETE CASCADE, reason TEXT NOT NULL, time REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_entry(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,stamp BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS lite_history(id INTEGER PRIMARY KEY, time REAL NOT NULL, pair TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS lite_deferred(pair TEXT NOT NULL REFERENCES lite_pair(id) ON DELETE CASCADE,path TEXT NOT NULL COLLATE BINARY,payload BLOB NOT NULL,PRIMARY KEY(pair,path)) WITHOUT ROWID;
@@ -184,20 +185,53 @@ final class SnapshotDatabase {
         }
         return SavedPair(binding:header.0,dirty:header.1,verifiedAt:header.2,entries:entries)
     }
-    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry],stoppedBatchBoot:String?=nil,allowStoppedBatch:Bool=false)throws {
+    func retiredBatches(matching binding:PairBinding,excluding configured:Set<UUID>)throws->[UUID] {
+        guard try hasActiveBatch() else{return []}
+        var ids=[UUID]()
+        for row in try pending() where !configured.contains(row.pair) {
+            guard try !batch(row.pair).isEmpty,let old=try self.binding(row.pair),
+                  old==binding,old.sourcePath.utf8.elementsEqual(binding.sourcePath.utf8),
+                  old.targetPath.utf8.elementsEqual(binding.targetPath.utf8),
+                  try deferred(row.pair).isEmpty else{continue}
+            ids.append(row.pair)
+        }
+        return ids
+    }
+    func replace(_ id:UUID,binding:PairBinding,entries:[String:SnapshotEntry],stoppedBatchBoot:String?=nil,allowStoppedBatch:Bool=false,retired:[UUID]=[])throws {
         batchAliases.removeValue(forKey:id)
         try transaction {
-            let outstanding=try batch(id)
-            if !outstanding.isEmpty {
+            // A fresh inventory supersedes stopped single-operation journals
+            // as well as batches. Never retain a source proof for an uncertain
+            // path or its descendants merely because metadata still matches.
+            let isolated = try deferred(id)
+            let single = try pending(id)
+            let uncertain = isolated + (single.map { [$0] } ?? [])
+            var unconfirmed=Set(uncertain.map{WindowsPathSafety.comparisonFold($0.path)})
+            for owner in [id]+retired {
+                let outstanding=try batch(owner)
+                if owner==id && outstanding.isEmpty {continue}
                 // A complete, explicit destination inventory may supersede
                 // a stopped batch. Never publish staged content or grant
                 // a source proof for a member merely observed in the scan.
-                guard allowStoppedBatch,try self.binding(id)==binding,
-                      try isDirty(id)==true,try pending(id)==outstanding.first,
-                      outstanding.allSatisfy({$0.safeToInspect(currentBoot:stoppedBatchBoot)}),
-                      outstanding.allSatisfy({entries[$0.path]?.sourceProof==nil})
+                guard allowStoppedBatch,!outstanding.isEmpty,try self.binding(owner)==binding,
+                      try isDirty(owner)==true,try pending(owner)==outstanding.first,
+                      outstanding.allSatisfy({$0.safeToInspect(currentBoot:stoppedBatchBoot)})
                 else{throw LiteError.blocked("Lotto precedente ancora in verifica")}
-                try storeBatch(id,[])
+                unconfirmed.formUnion(outstanding.map{WindowsPathSafety.comparisonFold($0.path)})
+                if owner==id {
+                    guard outstanding.allSatisfy({entries[$0.path]?.sourceProof==nil}) else{
+                        throw LiteError.blocked("Conferma lotto senza verifica")
+                    }
+                    try storeBatch(id,[])
+                } else {
+                    guard try deferred(owner).isEmpty else{throw failure()}
+                    // Cascade only the obsolete snapshot and its stopped journal.
+                    try statement("DELETE FROM lite_pair WHERE id=?"){s in
+                        try bind(owner.uuidString,1,s);try done(s)
+                        guard sqlite3_changes(db)==1 else{throw failure()}
+                    }
+                    batchAliases.removeValue(forKey:owner)
+                }
             }
             try statement("INSERT INTO lite_pair VALUES(?,?,0,?) ON CONFLICT(id) DO UPDATE SET binding=excluded.binding,dirty=0,verified=excluded.verified"){s in
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(binding),2,s)
@@ -205,12 +239,17 @@ final class SnapshotDatabase {
                 try done(s)
             }
             try clearPending(id)
+            try statement("DELETE FROM lite_dirty_reason WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
             try statement("DELETE FROM lite_deferred WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
             try statement("DELETE FROM lite_entry WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
             try statement("INSERT INTO lite_entry VALUES(?,?,?)"){s in
                 let encoder=JSONEncoder()
                 for (path,entry) in entries {
-                    try bind(id.uuidString,1,s);try bind(path,2,s);try bind(encoder.encode(entry),3,s);try done(s)
+                    try bind(id.uuidString,1,s);try bind(path,2,s)
+                    let foldedPath=WindowsPathSafety.comparisonFold(path)
+                    let saved = unconfirmed.contains(where:{foldedPath==$0 || foldedPath.hasPrefix($0+"/")})
+                        ? SnapshotEntry(target:entry.target,sourceProof:nil) : entry
+                    try bind(encoder.encode(saved),3,s);try done(s)
                     guard sqlite3_reset(s)==SQLITE_OK,sqlite3_clear_bindings(s)==SQLITE_OK else { throw failure() }
                 }
             }
@@ -346,7 +385,7 @@ final class SnapshotDatabase {
                 try bind(intent.pair.uuidString,1,s);try bind(intent.path,2,s);try done(s)
                 guard sqlite3_changes(db)==1 else{throw failure()}
             }
-            try storePending(intent);try dirty(intent.pair,true)
+            try storePending(intent);try dirty(intent.pair,true,reason:"[DEFERRED_RETRY] \(intent.kind.rawValue): \(intent.path)")
         }
     }
     /// Durable in-flight batch only, not a queue of future sync events.
@@ -385,7 +424,7 @@ final class SnapshotDatabase {
                 try bind(id.uuidString,1,s);try bind(JSONEncoder().encode(rows),2,s);try done(s)
             }
             try storePendingPayload(id,batchGuard(id))
-            try dirty(id,true)
+            try dirty(id,true,reason:"[BATCH_PENDING] Lotto non ancora confermato; elementi=\(rows.count); primo percorso=\(rows[0].path)")
         }
     }
     /// Reserve capacity and persist ALL intents in a single FULL transaction
@@ -502,16 +541,34 @@ final class SnapshotDatabase {
         try transaction {
             try requireNoBatch(intent.pair)
             guard try pending(intent.pair)==nil else{throw LiteError.blocked("Operazione precedente ancora in verifica")}
-            try dirty(intent.pair,true)
+            try dirty(intent.pair,true,reason:"[MUTATION_PENDING] \(intent.kind.rawValue): \(intent.path)")
             try storePending(intent)
             if let capacities {try saveCapacities(capacities)}
         }
     }
-    func dirty(_ id:UUID,_ value:Bool)throws {
+    func dirty(_ id:UUID,_ value:Bool,reason:String="[UNKNOWN] Causa non registrata")throws {
         try statement("UPDATE lite_pair SET dirty=? WHERE id=?"){s in
             guard sqlite3_bind_int(s,1,value ? 1:0)==SQLITE_OK else { throw failure() }
             try bind(id.uuidString,2,s);try done(s)
             guard sqlite3_changes(db)==1 else { throw failure() }
+        }
+        if value {
+            try statement("INSERT OR REPLACE INTO lite_dirty_reason(pair,reason,time) VALUES(?,?,?)"){s in
+                try bind(id.uuidString,1,s);try bind(reason,2,s)
+                guard sqlite3_bind_double(s,3,Date().timeIntervalSince1970)==SQLITE_OK else{throw failure()}
+                try done(s)
+            }
+        } else {
+            try statement("DELETE FROM lite_dirty_reason WHERE pair=?"){s in try bind(id.uuidString,1,s);try done(s)}
+        }
+    }
+    func dirtyReason(_ id:UUID)throws->String? {
+        try statement("SELECT reason,time FROM lite_dirty_reason WHERE pair=?"){s in
+            try bind(id.uuidString,1,s)
+            let rc=sqlite3_step(s)
+            if rc==SQLITE_DONE{return nil}
+            guard rc==SQLITE_ROW,let reason=sqlite3_column_text(s,0) else{throw failure()}
+            return String(cString:reason)+"; registrato="+ISO8601DateFormatter().string(from:Date(timeIntervalSince1970:sqlite3_column_double(s,1)))
         }
     }
     func put(_ id:UUID,_ path:String,_ entry:SnapshotEntry)throws {

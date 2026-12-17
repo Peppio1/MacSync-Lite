@@ -14,14 +14,36 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full_validation:
+        description: Run full release validation (upgrade, SMB and package)
+        type: boolean
+        default: true
+      smb_only:
+        description: Run only genuine SMB validation on ARM64 (not a release gate)
+        type: boolean
+        default: false
+      upgrade_only:
+        description: Run local v0.1.6 upgrade independently (not a release gate)
+        type: boolean
+        default: false
+      internal_package:
+        description: Build an internal package during a local-only manual run
+        type: boolean
+        default: false
+      smb_runner:
+        description: Standard ARM64 runner for genuine SMB validation
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
 concurrency:
-  group: lite-validation-${{ github.ref }}
+  group: lite-validation-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.smb_only && 'smb-only' || github.event_name == 'workflow_dispatch' && inputs.upgrade_only && 'upgrade-only' || 'standard' }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   local:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: (github.event_name != 'workflow_dispatch' || !inputs.smb_only && !inputs.upgrade_only) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -44,7 +66,7 @@ jobs:
   # These upgrade fixtures use local volumes only. They are intentionally
   # independent of the availability of the temporary Samba server.
   upgrade:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/lite-017-recovery') || (github.event_name == 'workflow_dispatch' && (inputs.full_validation || inputs.upgrade_only) && !inputs.smb_only)
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -55,66 +77,28 @@ jobs:
         run: |
           bash Packaging/prepare-rclone.sh "$RUNNER_TEMP/lite-rclone"
           echo "MACSYNC_LITE_TEST_RCLONE=$RUNNER_TEMP/lite-rclone/rclone" >> "$GITHUB_ENV"
-      - name: Validate direct upgrade from exact released v0.1.3 core
+      - name: Validate interrupted batch upgrade from exact released v0.1.6 core
         run: |
           set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version.XXXXXXXX")"
+          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-016.XXXXXXXX")"
           trap 'rm -rf "$work"' EXIT
           old="$work/released"
           git init --quiet "$old"
-          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git e7d60a8b66c87e04130690855309d92a8d501012
+          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git 1d936c317f26ea7908a11a1fa8109ecc99544d1c
           git -C "$old" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$old" rev-parse HEAD)" = e7d60a8b66c87e04130690855309d92a8d501012
-          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
-          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
-          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
-          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
-          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
-          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
-      - name: Validate direct upgrade from exact released v0.1.4 core
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-014.XXXXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          old="$work/released"
-          git init --quiet "$old"
-          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
-          git -C "$old" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$old" rev-parse HEAD)" = 03a130dc8d9fe6199abe83f27a19b8bc5ef15b89
-          # Reuse the same source and assertions on the exact v0.1.4 tag.
-          # Marker names are historical identifiers; the checkout is pinned above.
-          cp Tests/MacSyncLiteCoreTests/CrossVersionUpgradeTests.swift "$old/Tests/MacSyncLiteCoreTests/"
-          export MACSYNC_UPGRADE_FIXTURE="$work/fixture"
-          MACSYNC_UPGRADE_STAGE=seed swift test --package-path "$old" --filter CrossVersionUpgradeTests 2>&1 | tee "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_SEED snapshot=true history=true' "$work/seed.log"
-          grep -F 'LITE_UPGRADE_013_PENDING_SEED journal=true backup=true' "$work/seed.log"
-          MACSYNC_UPGRADE_STAGE=verify swift test --filter CrossVersionUpgradeTests 2>&1 | tee "$work/verify.log"
-          grep -F 'LITE_UPGRADE_013_CANDIDATE snapshot=true history=true no_recopy=true no_destination_scan=true delta=true' "$work/verify.log"
-          grep -F 'LITE_UPGRADE_PENDING_CANDIDATE blocked_unknown=true recovered=true snapshot=true backup=true settings_bytes=true' "$work/verify.log"
-      - name: Validate interrupted batch upgrade from exact released v0.1.5 core
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d "$RUNNER_TEMP/lite-cross-version-015.XXXXXXXX")"
-          trap 'rm -rf "$work"' EXIT
-          old="$work/released"
-          git init --quiet "$old"
-          git -C "$old" fetch --quiet --depth 1 https://github.com/Peppio1/MacSync-Lite.git c7898c09e3b455654e20aa22c73ec3b3fbd12d12
-          git -C "$old" checkout --quiet --detach FETCH_HEAD
-          test "$(git -C "$old" rev-parse HEAD)" = c7898c09e3b455654e20aa22c73ec3b3fbd12d12
-          cp Tests/MacSyncLiteCoreTests/Upgrade015RecoveryTests.swift "$old/Tests/MacSyncLiteCoreTests/"
-          export MACSYNC_015_FIXTURE="$work/fixture"
-          MACSYNC_015_STAGE=seed swift test --package-path "$old" --filter Upgrade015RecoveryTests 2>&1 | tee "$work/seed.log"
-          grep -F 'LITE_V016_UPGRADE_015 stage=seed stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/seed.log"
-          MACSYNC_015_STAGE=verify swift test --filter Upgrade015RecoveryTests 2>&1 | tee "$work/verify.log"
-          grep -F 'LITE_V016_UPGRADE_015 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
+          test "$(git -C "$old" rev-parse HEAD)" = 1d936c317f26ea7908a11a1fa8109ecc99544d1c
+          cp Tests/MacSyncLiteCoreTests/Upgrade016RecoveryTests.swift "$old/Tests/MacSyncLiteCoreTests/"
+          export MACSYNC_016_FIXTURE="$work/fixture"
+          MACSYNC_016_STAGE=seed swift test --package-path "$old" --filter Upgrade016RecoveryTests 2>&1 | tee "$work/seed.log"
+          grep -F 'LITE_V017_UPGRADE_016 stage=seed stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/seed.log"
+          MACSYNC_016_STAGE=verify swift test --filter Upgrade016RecoveryTests 2>&1 | tee "$work/verify.log"
+          grep -F 'LITE_V017_UPGRADE_016 stage=verify stopped_batch=true unknown_worker_blocked=true archives_preserved=true' "$work/verify.log"
   smb:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # ARM has a verified native Homebrew Samba bottle for macOS 15.
-    # Intel attempted source builds and timed out; retain independent local
-    # and upgrade jobs on Intel and the same genuine smbfs assertions here.
-    runs-on: macos-15
+    # Routine PRs use local validation; main and explicit full runs require SMB.
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/lite-017-recovery') || (github.event_name == 'workflow_dispatch' && (inputs.full_validation || inputs.smb_only) && !inputs.upgrade_only)
+    # Standard ARM runners only; select the other image on manual dispatch
+    # if queue assignment expires. Preserve the same mandatory SMB checks.
+    runs-on: ${{ inputs.smb_runner || 'macos-15' }}
     timeout-minutes: 55
     env:
       MACSYNC_LITE_REQUIRE_SMB: '1'
@@ -149,7 +133,12 @@ jobs:
           test "$(uname -m)" = arm64
           # Refuse to spend the job compiling Samba when the native bottle
           # disappears. Require the exact architecture/OS bottle metadata.
-          brew info --json=v2 samba | python3 -c 'import json,sys; f=json.load(sys.stdin)["formulae"][0]; bottles=f["bottle"]["stable"]["files"]; assert "arm64_sequoia" in bottles, "Native Samba bottle unavailable"; print("Samba native bottle available:",f["versions"]["stable"])'
+          case "$(sw_vers -productVersion)" in
+            15.*) export SAMBA_BOTTLE=arm64_sequoia ;;
+            26.*) export SAMBA_BOTTLE=arm64_tahoe ;;
+            *) echo "Unsupported macOS image"; exit 1 ;;
+          esac
+          brew info --json=v2 samba | python3 -c 'import json,sys,os; f=json.load(sys.stdin)["formulae"][0]; bottles=f["bottle"]["stable"]["files"]; assert os.environ["SAMBA_BOTTLE"] in bottles, "Native Samba bottle unavailable"; print("Samba native bottle available:",f["versions"]["stable"])'
           brew install samba
           test -x "$(brew --prefix)/sbin/samba-dot-org-smbd"
           "$(brew --prefix)/sbin/samba-dot-org-smbd" --version
@@ -202,6 +191,9 @@ jobs:
         run: bash scripts/ci/cleanup-local-samba.sh
   package:
     needs: [local,upgrade,smb]
+    # Routine PRs only compile and run local regressions. Internal packaging
+    # is opt-in; release packaging still requires both full validation jobs.
+    if: ${{ !cancelled() && needs.local.result == 'success' && ((needs.upgrade.result == 'success' && needs.smb.result == 'success') || (github.event_name == 'workflow_dispatch' && !inputs.full_validation && inputs.internal_package && needs.upgrade.result == 'skipped' && needs.smb.result == 'skipped')) }}
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:

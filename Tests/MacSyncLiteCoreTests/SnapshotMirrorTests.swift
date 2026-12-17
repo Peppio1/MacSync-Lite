@@ -50,6 +50,111 @@ final class SnapshotMirrorTests:XCTestCase {
         XCTAssertTrue(scans.allSatisfy{$0 == .source},"A synchronization must never invoke a full destination scan")
         return result
     }
+    func testFreshInventoryInvalidatesDeferredSourceProof()throws {
+        try lab { l in
+            try write("original","uncertain.jpg",l.source)
+            try write("stable","stable.jpg",l.source)
+            do {
+                let e=try engine(l)
+                _=try e.verifyArchive([l.pair])
+                _=try e.synchronize([l.pair],mirrorEnabled:false)
+            }
+            let dbURL=l.state.appendingPathComponent("snapshot.sqlite3")
+            do {
+                let db=try SnapshotDatabase(dbURL)
+                let saved=try XCTUnwrap(db.read(l.pair.id))
+                let previous=try XCTUnwrap(saved.entries["uncertain.jpg"])
+                XCTAssertNotNil(previous.sourceProof)
+                let intent=MutationIntent(pair:l.pair.id,path:"uncertain.jpg",kind:.copy,
+                    previous:previous,source:try FileStamp(rawStat(l.source.appendingPathComponent("uncertain.jpg"))),
+                    sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+                try db.beginMutation(intent)
+                try db.markQuiescent(l.pair.id)
+                try db.deferPending(l.pair.id)
+            }
+            do {
+                let e=try engine(l)
+                _=try e.scanDestinations([l.pair])
+            }
+            let db=try SnapshotDatabase(dbURL)
+            let saved=try XCTUnwrap(db.read(l.pair.id))
+            XCTAssertTrue(try db.deferred(l.pair.id).isEmpty)
+            XCTAssertNil(saved.entries["uncertain.jpg"]?.sourceProof)
+            XCTAssertNotNil(saved.entries["stable.jpg"]?.sourceProof)
+            XCTAssertEqual(try read("uncertain.jpg",l.target),"original")
+        }
+    }
+
+    func testFreshInventoryReplansDeferredCopyAndMirrorConverges()throws {
+        try lab { l in
+            try write("original","keep.jpg",l.source)
+            try write("obsolete","obsolete.jpg",l.source)
+            do {
+                let e=try engine(l)
+                _=try e.verifyArchive([l.pair])
+                _=try e.synchronize([l.pair],mirrorEnabled:false)
+            }
+            let dbURL=l.state.appendingPathComponent("snapshot.sqlite3")
+            do {
+                let db=try SnapshotDatabase(dbURL)
+                let saved=try XCTUnwrap(db.read(l.pair.id))
+                let intent=MutationIntent(pair:l.pair.id,path:"keep.jpg",kind:.copy,
+                    previous:try XCTUnwrap(saved.entries["keep.jpg"]),
+                    source:try FileStamp(rawStat(l.source.appendingPathComponent("keep.jpg"))),
+                    sourceParents:[:],bootSession:MutationIntent.currentBootSession())
+                try db.beginMutation(intent)
+                try db.markQuiescent(l.pair.id)
+                try db.deferPending(l.pair.id)
+            }
+            try write("new source contents","keep.jpg",l.source)
+            try write("divergent target","keep.jpg",l.target)
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("obsolete.jpg"))
+            let e=try engine(l)
+            _=try e.scanDestinations([l.pair])
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(result.deferredDeletions,0)
+            XCTAssertEqual(try read("keep.jpg",l.target),"new source contents")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("obsolete.jpg").path))
+            let again=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true)
+            XCTAssertEqual(again.copied,0)
+            XCTAssertEqual(again.deleted,0)
+            XCTAssertEqual(again.errors,0)
+        }
+    }
+
+    func testUnattendedDirtySnapshotCorrectiveInventory()throws {
+        try lab { l in
+            try write("original","keep.jpg",l.source)
+            try write("obsolete","obsolete.jpg",l.source)
+            do {
+                let e=try engine(l)
+                _=try e.verifyArchive([l.pair])
+                _=try e.synchronize([l.pair],mirrorEnabled:false)
+            }
+            do {
+                let db=try SnapshotDatabase(l.state.appendingPathComponent("snapshot.sqlite3"))
+                try db.dirty(l.pair.id,true,reason:"[TEST_INTERRUPTION] Simulazione snapshot incerto")
+                XCTAssertTrue(try XCTUnwrap(db.dirtyReason(l.pair.id)).contains("TEST_INTERRUPTION"))
+            }
+            try write("changed","keep.jpg",l.source)
+            try FileManager.default.removeItem(at:l.source.appendingPathComponent("obsolete.jpg"))
+            let e=try engine(l)
+            var scans:[MirrorEngine.ScanSide]=[]
+            let cycle=UUID()
+            let result=try e.synchronize([l.pair],mirrorEnabled:true,continueOnError:true,onScan:{scans.append($0)},cycle:cycle)
+            let warnings=try LiteFileHistory.events(stateDirectory:l.state,cycle:cycle,kind:.skipped)
+            XCTAssertTrue(warnings.contains{$0.message.contains("RECOVERY_DIRTY_SNAPSHOT") && $0.message.contains("TEST_INTERRUPTION") && $0.sourceRoot==l.source.path && $0.destinationRoot==l.target.path})
+            XCTAssertEqual(scans.filter{$0 == .destination}.count,1)
+            XCTAssertEqual(result.errors,0)
+            XCTAssertEqual(try read("keep.jpg",l.target),"changed")
+            XCTAssertFalse(FileManager.default.fileExists(atPath:l.target.appendingPathComponent("obsolete.jpg").path))
+            let again=try runCycle(e,[l.pair])
+            XCTAssertEqual(again.copied,0)
+            XCTAssertEqual(again.deleted,0)
+        }
+    }
+
     private func persistentScenario(_ l:Lab,transfer:StageTransferEngine)throws {
         try write("initial","existing.jpg",l.source)
         try write("old","obsolete/old.jpg",l.target)
